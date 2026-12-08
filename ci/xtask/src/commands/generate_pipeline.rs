@@ -64,7 +64,11 @@ async fn generate_agave_pipeline() -> Result<buildkite::Pipeline> {
     }
 
     info!("Branch matches no known pattern, running full pipeline.");
-    generate_full_pipeline()
+    let mut pipeline = generate_full_pipeline()?;
+    if branch == "master" {
+        pipeline.set_priority(-10);
+    }
+    Ok(pipeline)
 }
 
 fn generate_private_pipeline() -> Result<buildkite::Pipeline> {
@@ -273,7 +277,6 @@ impl PullRequestPipelineFlags {
                 || changed_files.iter().any(|file| {
                     file.ends_with("scripts/coverage.sh")
                         || file.ends_with("ci/test-coverage.sh")
-                        || file.ends_with("ci/intercept.sh")
                         || file.ends_with("ci/codecov-env.sh")
                         || file.starts_with("ci/coverage/")
                 }),

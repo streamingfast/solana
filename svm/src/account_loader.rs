@@ -3,9 +3,8 @@ use qualifier_attr::{field_qualifiers, qualifiers};
 use {
     crate::{
         account_overrides::AccountOverrides,
-        rent_calculator::{RENT_EXEMPT_RENT_EPOCH, check_static_account_rent_state_transition},
-        rollback_accounts::RollbackAccounts,
-        transaction_error_metrics::TransactionErrorMetrics,
+        rent_calculator::check_static_account_rent_state_transition,
+        rollback_accounts::RollbackAccounts, transaction_error_metrics::TransactionErrorMetrics,
     },
     ahash::{AHashMap, AHashSet},
     solana_account::{
@@ -364,24 +363,6 @@ impl<CB: AccountLoadCallback> AccountLoadCallback for AccountLoader<'_, CB> {
     }
 }
 
-/// Set the rent epoch to u64::MAX if the account is rent exempt.
-///
-/// TODO: This function is used to update the rent epoch of an account. Once we
-/// completely switched to lthash, where rent_epoch is ignored in accounts
-/// hashing, we can remove this function.
-pub fn update_rent_exempt_status_for_account(rent: &Rent, account: &mut AccountSharedData) {
-    // Now that rent fee collection is disabled, we won't collect rent for any
-    // account. If there are any rent paying accounts, their `rent_epoch` won't
-    // change either. However, if the account itself is rent-exempted but its
-    // `rent_epoch` is not u64::MAX, we will set its `rent_epoch` to u64::MAX.
-    // In such case, the behavior stays the same as before.
-    if account.rent_epoch() != RENT_EXEMPT_RENT_EPOCH
-        && rent.is_exempt(account.lamports(), account.data().len())
-    {
-        account.set_rent_epoch(RENT_EXEMPT_RENT_EPOCH);
-    }
-}
-
 /// Load filter for fee-payer accounts. A fee-payer must exist and be a system account with no
 /// data or a nonce account; any other owner or data length fails `get_system_account_kind`.
 pub fn fee_payer_load_filter(lamports: u64, owner: &Pubkey, data_len: usize) -> bool {
@@ -401,7 +382,6 @@ pub fn validate_fee_payer(
     error_metrics: &mut TransactionErrorMetrics,
     rent: &Rent,
     fee: u64,
-    relax_post_exec_min_balance_check: bool,
 ) -> Result<()> {
     if payer_account.lamports() == 0 {
         error_metrics.account_not_found += 1;
@@ -441,7 +421,6 @@ pub fn validate_fee_payer(
         payer_account.data().len(),
         rent,
         payer_index,
-        relax_post_exec_min_balance_check,
     )
 }
 
@@ -450,7 +429,6 @@ pub(crate) fn load_transaction<CB: AccountLoadCallback>(
     message: &impl SVMMessage,
     validation_result: TransactionValidationResult,
     error_metrics: &mut TransactionErrorMetrics,
-    rent: &Rent,
 ) -> TransactionLoadResult {
     match validation_result {
         TransactionValidationResult::Unprocessable(e) => TransactionLoadResult::Unprocessable(e),
@@ -465,7 +443,6 @@ pub(crate) fn load_transaction<CB: AccountLoadCallback>(
                 tx_details.loaded_fee_payer_account,
                 &mut loaded_transaction_data_size,
                 error_metrics,
-                rent,
             );
 
             match load_result {
@@ -543,7 +520,6 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
     loaded_fee_payer_account: LoadedTransactionAccount,
     loaded_tx_data_size: &mut LoadedTransactionDataSize,
     error_metrics: &mut TransactionErrorMetrics,
-    rent: &Rent,
 ) -> Result<Vec<KeyedAccountSharedData>> {
     let account_keys = message.account_keys();
     let mut loaded_transaction_accounts = Vec::with_capacity(account_keys.len());
@@ -557,8 +533,6 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
         error_metrics,
     )?;
 
-    let loaderv3_programdata_size_floor =
-        account_loader.feature_set.loaderv3_programdata_size_floor;
     let mut collect_loaded_account =
         |account_loader: &mut AccountLoader<CB>, key: &Pubkey, loaded_account| -> Result<()> {
             let LoadedTransactionAccount {
@@ -588,27 +562,14 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
                 if !account_keys.iter().any(|key| programdata_address == *key)
                     && !additional_loaded_accounts.contains(&programdata_address)
                 {
-                    // ...then we:
-                    // * Old behavior: If programdata exists, add base size plus data size.
-                    // * New behavior: Unconditionally add base size plus the greater of
-                    //   its data size or the minimum `size_of_programdata_metadata()`.
-                    let maybe_programdata_account =
-                        account_loader.load_account(&programdata_address);
-
-                    let programdata_charged_size = if loaderv3_programdata_size_floor {
-                        let data_size = maybe_programdata_account
-                            .as_ref()
-                            .map(|account| account.account.data().len())
-                            .unwrap_or(0)
-                            .max(UpgradeableLoaderState::size_of_programdata_metadata());
-
-                        TRANSACTION_ACCOUNT_BASE_SIZE.saturating_add(data_size)
-                    } else {
-                        maybe_programdata_account
-                            .map(|account| account.loaded_size)
-                            .unwrap_or(0)
-                    };
-
+                    // Charge at least the metadata size, even if ProgramData is missing.
+                    let data_size = account_loader
+                        .load_account(&programdata_address)
+                        .map(|account| account.account.data().len())
+                        .unwrap_or(0)
+                        .max(UpgradeableLoaderState::size_of_programdata_metadata());
+                    let programdata_charged_size =
+                        TRANSACTION_ACCOUNT_BASE_SIZE.saturating_add(data_size);
                     loaded_tx_data_size
                         .increase_calculated_data_size(programdata_charged_size, error_metrics)?;
                     additional_loaded_accounts.insert(programdata_address);
@@ -629,9 +590,8 @@ fn load_transaction_accounts<CB: AccountLoadCallback>(
     )?;
 
     // Attempt to load and collect remaining non-fee payer accounts.
-    for (account_index, account_key) in account_keys.iter().enumerate().skip(1) {
-        let loaded_account =
-            load_transaction_account(account_loader, message, account_key, account_index, rent)?;
+    for account_key in account_keys.iter().skip(1) {
+        let loaded_account = load_transaction_account(account_loader, message, account_key)?;
         collect_loaded_account(account_loader, account_key, loaded_account)?;
     }
 
@@ -658,10 +618,7 @@ fn load_transaction_account<CB: AccountLoadCallback>(
     account_loader: &mut AccountLoader<CB>,
     message: &impl SVMMessage,
     account_key: &Pubkey,
-    account_index: usize,
-    rent: &Rent,
 ) -> Result<LoadedTransactionAccount> {
-    let is_writable = message.is_writable(account_index);
     if solana_sdk_ids::sysvar::instructions::check_id(account_key) {
         // Since the instructions sysvar is constructed by the SVM and modified
         // for each transaction instruction, it cannot be loaded.
@@ -669,14 +626,10 @@ fn load_transaction_account<CB: AccountLoadCallback>(
             loaded_size: 0,
             account: construct_instructions_account(message)?,
         })
-    } else if let Some(mut loaded_account) = account_loader.load_account(account_key) {
-        if is_writable {
-            update_rent_exempt_status_for_account(rent, &mut loaded_account.account);
-        }
+    } else if let Some(loaded_account) = account_loader.load_account(account_key) {
         Ok(loaded_account)
     } else {
-        let mut default_account = AccountSharedData::default();
-        default_account.set_rent_epoch(RENT_EXEMPT_RENT_EPOCH);
+        let default_account = AccountSharedData::default();
         Ok(LoadedTransactionAccount {
             loaded_size: default_account.data().len(),
             account: default_account,
@@ -800,10 +753,9 @@ mod tests {
         }
     }
 
-    fn load_accounts_with_features_and_rent(
+    fn load_accounts_with_features(
         tx: Transaction,
         accounts: &[KeyedAccountSharedData],
-        rent: &Rent,
         error_metrics: &mut TransactionErrorMetrics,
         feature_set: SVMFeatureSet,
     ) -> TransactionLoadResult {
@@ -830,7 +782,6 @@ mod tests {
                 ..ValidatedTransactionDetails::default()
             }),
             error_metrics,
-            rent,
         )
     }
 
@@ -857,17 +808,14 @@ mod tests {
         let transaction_accounts = [
             (
                 fee_payer.pubkey(),
-                AccountSharedData::new(100, 0, &Pubkey::default()),
+                AccountSharedData::empty(100, &Pubkey::default()),
             ),
-            (
-                touched_key,
-                AccountSharedData::new(1, 0, &Pubkey::default()),
-            ),
+            (touched_key, AccountSharedData::empty(1, &Pubkey::default())),
             (
                 untouched_key,
-                AccountSharedData::new(2, 0, &Pubkey::default()),
+                AccountSharedData::empty(2, &Pubkey::default()),
             ),
-            (program, AccountSharedData::new(3, 0, &Pubkey::default())),
+            (program, AccountSharedData::empty(3, &Pubkey::default())),
         ];
 
         // Fee payer (index 0) and the VM-modified account (index 1) are marked;
@@ -903,7 +851,7 @@ mod tests {
         let key0 = keypair.pubkey();
         let key1 = Pubkey::from([5u8; 32]);
 
-        let account = AccountSharedData::new(1, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(1, &Pubkey::default());
         accounts.push((key0, account));
 
         let account = AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::default());
@@ -919,13 +867,8 @@ mod tests {
         );
 
         let feature_set = SVMFeatureSet::all_enabled();
-        let load_results = load_accounts_with_features_and_rent(
-            tx,
-            &accounts,
-            &Rent::default(),
-            &mut error_metrics,
-            feature_set,
-        );
+        let load_results =
+            load_accounts_with_features(tx, &accounts, &mut error_metrics, feature_set);
 
         assert_eq!(error_metrics.account_not_found.0, 1);
         assert!(matches!(
@@ -946,12 +889,10 @@ mod tests {
         let key0 = keypair.pubkey();
         let key1 = Pubkey::from([5u8; 32]);
 
-        let mut account = AccountSharedData::new(1, 0, &Pubkey::default());
-        account.set_rent_epoch(1);
+        let account = AccountSharedData::empty(1, &Pubkey::default());
         accounts.push((key0, account));
 
-        let mut account = AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::default());
-        account.set_rent_epoch(1);
+        let account = AccountSharedData::new_with_data(2, vec![0; 1], &Pubkey::default());
         accounts.push((key1, account));
 
         let instructions = vec![CompiledInstruction::new(2, &(), vec![0, 1])];
@@ -964,13 +905,8 @@ mod tests {
         );
 
         let feature_set = SVMFeatureSet::all_enabled();
-        let loaded_accounts = load_accounts_with_features_and_rent(
-            tx,
-            &accounts,
-            &Rent::default(),
-            &mut error_metrics,
-            feature_set,
-        );
+        let loaded_accounts =
+            load_accounts_with_features(tx, &accounts, &mut error_metrics, feature_set);
 
         match &loaded_accounts {
             TransactionLoadResult::FeesOnly(fees_only_tx) => {
@@ -993,7 +929,7 @@ mod tests {
         let key0 = keypair.pubkey();
         let key1 = Pubkey::from([5u8; 32]);
 
-        let account = AccountSharedData::new(1, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(1, &Pubkey::default());
         accounts.push((key0, account));
 
         let mut account = AccountSharedData::new_with_data(40, vec![0; 1], &Pubkey::default());
@@ -1010,13 +946,8 @@ mod tests {
         );
 
         let feature_set = SVMFeatureSet::all_enabled();
-        let load_results = load_accounts_with_features_and_rent(
-            tx,
-            &accounts,
-            &Rent::default(),
-            &mut error_metrics,
-            feature_set,
-        );
+        let load_results =
+            load_accounts_with_features(tx, &accounts, &mut error_metrics, feature_set);
 
         assert_eq!(error_metrics.invalid_program_for_execution.0, 1);
         assert!(matches!(
@@ -1037,10 +968,10 @@ mod tests {
         let key0 = keypair.pubkey();
         let key1 = Pubkey::from([5u8; 32]);
 
-        let account = AccountSharedData::new(1, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(1, &Pubkey::default());
         accounts.push((key0, account));
 
-        let account = AccountSharedData::new(40, 0, &native_loader::id());
+        let account = AccountSharedData::empty(40, &native_loader::id());
         accounts.push((key1, account));
 
         let instructions = vec![CompiledInstruction::new(1, &(), vec![0])];
@@ -1053,13 +984,8 @@ mod tests {
         );
 
         let feature_set = SVMFeatureSet::all_enabled();
-        let load_results = load_accounts_with_features_and_rent(
-            tx,
-            &accounts,
-            &Rent::default(),
-            &mut error_metrics,
-            feature_set,
-        );
+        let load_results =
+            load_accounts_with_features(tx, &accounts, &mut error_metrics, feature_set);
 
         assert_eq!(error_metrics.invalid_program_for_execution.0, 0);
         match &load_results {
@@ -1084,20 +1010,25 @@ mod tests {
         let key1 = bpf_loader_upgradeable::id();
         let key2 = Pubkey::from([6u8; 32]);
 
-        let mut account = AccountSharedData::new(1, 0, &Pubkey::default());
-        account.set_rent_epoch(1);
+        let account = AccountSharedData::empty(1, &Pubkey::default());
         accounts.push((key0, account));
 
-        let mut account = AccountSharedData::new_with_data(40, vec![0; 1], &Pubkey::default());
-        account.set_executable(true);
-        account.set_rent_epoch(1);
-        account.set_owner(native_loader::id());
+        let account = AccountSharedData::from(Account {
+            lamports: 40,
+            data: vec![0; 1],
+            owner: native_loader::id(),
+            executable: true,
+            ..Account::default()
+        });
         accounts.push((key1, account));
 
-        let mut account = AccountSharedData::new_with_data(41, vec![0; 1], &Pubkey::default());
-        account.set_executable(true);
-        account.set_rent_epoch(1);
-        account.set_owner(key1);
+        let account = AccountSharedData::from(Account {
+            lamports: 41,
+            data: vec![0; 1],
+            owner: key1,
+            executable: true,
+            ..Account::default()
+        });
         accounts.push((key2, account));
 
         let instructions = vec![
@@ -1113,13 +1044,8 @@ mod tests {
         );
 
         let feature_set = SVMFeatureSet::all_enabled();
-        let loaded_accounts = load_accounts_with_features_and_rent(
-            tx,
-            &accounts,
-            &Rent::default(),
-            &mut error_metrics,
-            feature_set,
-        );
+        let loaded_accounts =
+            load_accounts_with_features(tx, &accounts, &mut error_metrics, feature_set);
 
         assert_eq!(error_metrics.account_not_found.0, 0);
         match &loaded_accounts {
@@ -1161,7 +1087,6 @@ mod tests {
             &tx,
             TransactionValidationResult::Loadable(ValidatedTransactionDetails::default()),
             &mut error_metrics,
-            &Rent::default(),
         )
     }
 
@@ -1194,11 +1119,11 @@ mod tests {
         setup_test_logger();
         let mut account_overrides = AccountOverrides::default();
         let slot_history_id = sysvar::slot_history::id();
-        let account = AccountSharedData::new(42, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(42, &Pubkey::default());
         account_overrides.set_slot_history(Some(account));
 
         let keypair = Keypair::new();
-        let account = AccountSharedData::new(1_000_000, 0, &Pubkey::default());
+        let account = AccountSharedData::empty(1_000_000, &Pubkey::default());
 
         let mut program_account = AccountSharedData::default();
         program_account.set_lamports(1);
@@ -1278,7 +1203,6 @@ mod tests {
         is_nonce: bool,
         payer_init_balance: u64,
         fee: u64,
-        relax_post_exec_min_balance_check: bool,
         expected_result: Result<()>,
         payer_post_balance: u64,
     }
@@ -1291,7 +1215,7 @@ mod tests {
             )
             .unwrap()
         } else {
-            AccountSharedData::new(test_parameter.payer_init_balance, 0, &system_program::id())
+            AccountSharedData::empty(test_parameter.payer_init_balance, &system_program::id())
         };
         let result = validate_fee_payer(
             &mut account,
@@ -1299,7 +1223,6 @@ mod tests {
             &mut TransactionErrorMetrics::default(),
             rent,
             test_parameter.fee,
-            test_parameter.relax_post_exec_min_balance_check,
         );
 
         assert_eq!(result, test_parameter.expected_result);
@@ -1316,44 +1239,38 @@ mod tests {
         // If payer account has sufficient balance, expect successful fee deduction,
         // regardless of feature gate status.
         {
-            for relax_post_exec_min_balance_check in [false, true] {
-                for (is_nonce, min_balance) in [
-                    (true, nonce_min_balance),
-                    (false, system_min_balance), // rent-exempt case
-                    (false, 0),                  // sub-exempt case, spend to zero
-                ] {
-                    validate_fee_payer_account(
-                        ValidateFeePayerTestParameter {
-                            is_nonce,
-                            payer_init_balance: min_balance + fee,
-                            fee,
-                            relax_post_exec_min_balance_check,
-                            expected_result: Ok(()),
-                            payer_post_balance: min_balance,
-                        },
-                        &rent,
-                    );
-                }
+            for (is_nonce, min_balance) in [
+                (true, nonce_min_balance),
+                (false, system_min_balance), // rent-exempt case
+                (false, 0),                  // sub-exempt case, spend to zero
+            ] {
+                validate_fee_payer_account(
+                    ValidateFeePayerTestParameter {
+                        is_nonce,
+                        payer_init_balance: min_balance + fee,
+                        fee,
+                        expected_result: Ok(()),
+                        payer_post_balance: min_balance,
+                    },
+                    &rent,
+                );
             }
         }
 
         // If payer account has no balance, expected AccountNotFound error
         // regardless feature gate status, or if payer is nonce account.
         {
-            for relax_post_exec_min_balance_check in [false, true] {
-                for is_nonce in [true, false] {
-                    validate_fee_payer_account(
-                        ValidateFeePayerTestParameter {
-                            is_nonce,
-                            payer_init_balance: 0,
-                            fee,
-                            relax_post_exec_min_balance_check,
-                            expected_result: Err(TransactionError::AccountNotFound),
-                            payer_post_balance: 0,
-                        },
-                        &rent,
-                    );
-                }
+            for is_nonce in [true, false] {
+                validate_fee_payer_account(
+                    ValidateFeePayerTestParameter {
+                        is_nonce,
+                        payer_init_balance: 0,
+                        fee,
+                        expected_result: Err(TransactionError::AccountNotFound),
+                        payer_post_balance: 0,
+                    },
+                    &rent,
+                );
             }
         }
 
@@ -1361,69 +1278,60 @@ mod tests {
         // before rent state transition checks return InsufficientFundsForFee,
         //while those that occur after return InsufficientFundsForRent.
         {
-            for relax_post_exec_min_balance_check in [false, true] {
-                for (is_nonce, payer_init_balance, expected_result) in [
-                    // rent-exempt nonce: arithmetic check fails before rent-state validation
-                    (
-                        true,
-                        nonce_min_balance + fee - 1,
-                        Err(TransactionError::InsufficientFundsForFee),
-                    ),
-                    // sub-exempt nonce: arithmetic check fails before rent-state validation
-                    (
-                        true,
-                        nonce_min_balance - 1,
-                        Err(TransactionError::InsufficientFundsForFee),
-                    ),
-                    // sub-exempt system: insufficient lamports to pay the fee at all
-                    (
-                        false,
-                        fee - 1,
-                        Err(TransactionError::InsufficientFundsForFee),
-                    ),
-                    // sub-exempt system: fee debit succeeds but an invalid state
-                    // transition of RentExempt -> RentPaying is produced if
-                    // relax_post_exec_min_balance_check is true. Otherwise, the
-                    // valid RentPaying -> RentPaying transition is produced.
-                    (
-                        false,
-                        system_min_balance - 1,
-                        if relax_post_exec_min_balance_check {
-                            Err(TransactionError::InsufficientFundsForRent { account_index: 0 })
-                        } else {
-                            Ok(())
-                        },
-                    ),
-                    // rent-exempt system: fee debit succeeds but drops below the rent-exempt minimum
-                    (
-                        false,
-                        system_min_balance + fee - 1,
-                        Err(TransactionError::InsufficientFundsForRent { account_index: 0 }),
-                    ),
-                ] {
-                    // Fee payer validation debits lamports before rent-state
-                    // validation, so only InsufficientFundsForFee leaves the
-                    // original balance unchanged.
-                    let expected_post_balance = if matches!(
+            for (is_nonce, payer_init_balance, expected_result) in [
+                // rent-exempt nonce: arithmetic check fails before rent-state validation
+                (
+                    true,
+                    nonce_min_balance + fee - 1,
+                    Err(TransactionError::InsufficientFundsForFee),
+                ),
+                // sub-exempt nonce: arithmetic check fails before rent-state validation
+                (
+                    true,
+                    nonce_min_balance - 1,
+                    Err(TransactionError::InsufficientFundsForFee),
+                ),
+                // sub-exempt system: insufficient lamports to pay the fee at all
+                (
+                    false,
+                    fee - 1,
+                    Err(TransactionError::InsufficientFundsForFee),
+                ),
+                // sub-exempt system: fee debit succeeds but an invalid state
+                // transition of RentExempt -> RentPaying is produced
+                (
+                    false,
+                    system_min_balance - 1,
+                    Err(TransactionError::InsufficientFundsForRent { account_index: 0 }),
+                ),
+                // rent-exempt system: fee debit succeeds but drops below the rent-exempt minimum
+                (
+                    false,
+                    system_min_balance + fee - 1,
+                    Err(TransactionError::InsufficientFundsForRent { account_index: 0 }),
+                ),
+            ] {
+                // Fee payer validation debits lamports before rent-state
+                // validation, so only InsufficientFundsForFee leaves the
+                // original balance unchanged.
+                let expected_post_balance = if matches!(
+                    expected_result,
+                    Err(TransactionError::InsufficientFundsForFee)
+                ) {
+                    payer_init_balance
+                } else {
+                    payer_init_balance - fee
+                };
+                validate_fee_payer_account(
+                    ValidateFeePayerTestParameter {
+                        is_nonce,
+                        payer_init_balance,
+                        fee,
                         expected_result,
-                        Err(TransactionError::InsufficientFundsForFee)
-                    ) {
-                        payer_init_balance
-                    } else {
-                        payer_init_balance - fee
-                    };
-                    validate_fee_payer_account(
-                        ValidateFeePayerTestParameter {
-                            is_nonce,
-                            payer_init_balance,
-                            fee,
-                            relax_post_exec_min_balance_check,
-                            expected_result,
-                            payer_post_balance: expected_post_balance,
-                        },
-                        &rent,
-                    );
-                }
+                        payer_post_balance: expected_post_balance,
+                    },
+                    &rent,
+                );
             }
         }
 
@@ -1432,37 +1340,31 @@ mod tests {
         {
             // try to spend rent-exempt nonce account down to zero
             let fee = nonce_min_balance;
-            for relax_post_exec_min_balance_check in [false, true] {
-                validate_fee_payer_account(
-                    ValidateFeePayerTestParameter {
-                        is_nonce: true,
-                        payer_init_balance: nonce_min_balance,
-                        fee,
-                        relax_post_exec_min_balance_check,
-                        expected_result: Err(TransactionError::InsufficientFundsForFee),
-                        payer_post_balance: nonce_min_balance,
-                    },
-                    &rent,
-                );
-            }
+            validate_fee_payer_account(
+                ValidateFeePayerTestParameter {
+                    is_nonce: true,
+                    payer_init_balance: nonce_min_balance,
+                    fee,
+                    expected_result: Err(TransactionError::InsufficientFundsForFee),
+                    payer_post_balance: nonce_min_balance,
+                },
+                &rent,
+            );
         }
 
         // normal payer account has balance of u64::MAX, so does fee; since it does not require
         // min_balance, expect successful fee deduction, regardless of feature gate status
         {
-            for relax_post_exec_min_balance_check in [false, true] {
-                validate_fee_payer_account(
-                    ValidateFeePayerTestParameter {
-                        is_nonce: false,
-                        payer_init_balance: u64::MAX,
-                        fee: u64::MAX,
-                        relax_post_exec_min_balance_check,
-                        expected_result: Ok(()),
-                        payer_post_balance: 0,
-                    },
-                    &rent,
-                );
-            }
+            validate_fee_payer_account(
+                ValidateFeePayerTestParameter {
+                    is_nonce: false,
+                    payer_init_balance: u64::MAX,
+                    fee: u64::MAX,
+                    expected_result: Ok(()),
+                    payer_post_balance: 0,
+                },
+                &rent,
+            );
         }
     }
 
@@ -1475,19 +1377,16 @@ mod tests {
 
         // nonce payer account has balance of u64::MAX, so does fee; the additional nonce
         // min_balance requirement makes the checked arithmetic fail regardless of feature gate.
-        for relax_post_exec_min_balance_check in [false, true] {
-            validate_fee_payer_account(
-                ValidateFeePayerTestParameter {
-                    is_nonce: true,
-                    payer_init_balance: u64::MAX,
-                    fee: u64::MAX,
-                    relax_post_exec_min_balance_check,
-                    expected_result: Err(TransactionError::InsufficientFundsForFee),
-                    payer_post_balance: u64::MAX,
-                },
-                &rent,
-            );
-        }
+        validate_fee_payer_account(
+            ValidateFeePayerTestParameter {
+                is_nonce: true,
+                payer_init_balance: u64::MAX,
+                fee: u64::MAX,
+                expected_result: Err(TransactionError::InsufficientFundsForFee),
+                payer_post_balance: u64::MAX,
+            },
+            &rent,
+        );
     }
 
     #[test]
@@ -1547,7 +1446,6 @@ mod tests {
             },
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
         assert_eq!(
             vec![(fee_payer_address, fee_payer_account)],
@@ -1602,7 +1500,6 @@ mod tests {
             },
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         assert_eq!(
@@ -1650,7 +1547,6 @@ mod tests {
             LoadedTransactionAccount::default(),
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         assert_eq!(result.err(), Some(TransactionError::ProgramAccountNotFound));
@@ -1695,7 +1591,6 @@ mod tests {
             LoadedTransactionAccount::default(),
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         assert_eq!(
@@ -1755,7 +1650,6 @@ mod tests {
             },
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         let expected_loaded_accounts_data_size = TRANSACTION_ACCOUNT_BASE_SIZE as u32 * 2;
@@ -1819,7 +1713,6 @@ mod tests {
             LoadedTransactionAccount::default(),
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         assert_eq!(result.err(), Some(TransactionError::ProgramAccountNotFound));
@@ -1875,7 +1768,6 @@ mod tests {
             LoadedTransactionAccount::default(),
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         assert_eq!(
@@ -1943,7 +1835,6 @@ mod tests {
             },
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         let expected_loaded_accounts_data_size = TRANSACTION_ACCOUNT_BASE_SIZE as u32 * 2;
@@ -2031,13 +1922,11 @@ mod tests {
             },
             &mut loaded_transaction_data_size,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         let expected_loaded_accounts_data_size = TRANSACTION_ACCOUNT_BASE_SIZE as u32 * 2;
 
-        let mut account_data = AccountSharedData::default();
-        account_data.set_rent_epoch(RENT_EXEMPT_RENT_EPOCH);
+        let account_data = AccountSharedData::default();
         assert_eq!(
             vec![
                 (key2.pubkey(), fee_payer_account),
@@ -2085,7 +1974,6 @@ mod tests {
             &sanitized_tx,
             TransactionValidationResult::Loadable(ValidatedTransactionDetails::default()),
             &mut error_metrics,
-            &Rent::default(),
         );
 
         let TransactionLoadResult::Loaded(loaded_transaction) = load_result else {
@@ -2109,7 +1997,6 @@ mod tests {
             &transaction_context,
             sanitized_tx.message(),
             &rent,
-            true,
         );
         assert_eq!(pre_account_state_info.len(), num_accounts);
 
@@ -2119,7 +2006,6 @@ mod tests {
                 sanitized_tx.message(),
                 &pre_account_state_info,
                 &rent,
-                true,
             )
             .len(),
             num_accounts,
@@ -2195,13 +2081,11 @@ mod tests {
             &sanitized_transaction,
             validation_result,
             &mut error_metrics,
-            &Rent::default(),
         );
 
         let loaded_accounts_data_size = TRANSACTION_ACCOUNT_BASE_SIZE as u32 * 2;
 
-        let mut account_data = AccountSharedData::default();
-        account_data.set_rent_epoch(RENT_EXEMPT_RENT_EPOCH);
+        let account_data = AccountSharedData::default();
 
         let TransactionLoadResult::Loaded(loaded_transaction) = load_result else {
             panic!("transaction loading failed");
@@ -2233,7 +2117,6 @@ mod tests {
     fn test_load_accounts_error() {
         let mock_bank = TestCallbacks::default();
         let mut account_loader = (&mock_bank).into();
-        let rent = Rent::default();
 
         let message = Message {
             account_keys: vec![Pubkey::new_from_array([0; 32])],
@@ -2261,7 +2144,6 @@ mod tests {
             &sanitized_transaction,
             validation_result,
             &mut TransactionErrorMetrics::default(),
-            &rent,
         );
 
         assert!(matches!(
@@ -2280,7 +2162,6 @@ mod tests {
             &sanitized_transaction,
             validation_result,
             &mut TransactionErrorMetrics::default(),
-            &rent,
         );
 
         assert!(matches!(
@@ -2325,7 +2206,7 @@ mod tests {
         let mock_bank = TestCallbacks::default();
         let mut account_loader = (&mock_bank).into();
 
-        let fee_payer_account = AccountSharedData::new(200, 0, &Pubkey::default());
+        let fee_payer_account = AccountSharedData::empty(200, &Pubkey::default());
         let load_result = load_transaction(
             &mut account_loader,
             &sanitized_message,
@@ -2337,7 +2218,6 @@ mod tests {
                 ..ValidatedTransactionDetails::default()
             }),
             &mut TransactionErrorMetrics::default(),
-            &Rent::default(),
         );
 
         assert!(matches!(
@@ -2350,38 +2230,9 @@ mod tests {
     }
 
     #[test]
-    fn test_update_rent_exempt_status_for_account() {
-        let rent = Rent::default();
-
-        let min_exempt_balance = rent.minimum_balance(0);
-        let mut account = AccountSharedData::from(Account {
-            lamports: min_exempt_balance,
-            ..Account::default()
-        });
-
-        update_rent_exempt_status_for_account(&rent, &mut account);
-        assert_eq!(account.rent_epoch(), RENT_EXEMPT_RENT_EPOCH);
-    }
-
-    #[test]
-    fn test_update_rent_exempt_status_for_rent_paying_account() {
-        let rent = Rent::default();
-
-        let mut account = AccountSharedData::from(Account {
-            lamports: 1,
-            ..Account::default()
-        });
-
-        update_rent_exempt_status_for_account(&rent, &mut account);
-        assert_eq!(account.rent_epoch(), 0);
-        assert_eq!(account.lamports(), 1);
-    }
-
-    #[test]
     fn test_account_loader_wrappers() {
         let fee_payer = Pubkey::new_unique();
         let mut fee_payer_account = AccountSharedData::default();
-        fee_payer_account.set_rent_epoch(u64::MAX);
         fee_payer_account.set_lamports(5000);
 
         let mut mock_bank = TestCallbacks::default();
@@ -2440,22 +2291,18 @@ mod tests {
 
     // note all magic numbers (how many accounts, how many instructions, how big to size buffers) are arbitrary
     // other than trying not to swamp programs with blank accounts and keep transaction size below the 64mb limit
-    #[test_case::test_case(false)]
-    #[test_case::test_case(true)]
-    fn test_load_transaction_accounts_data_sizes(loaderv3_programdata_size_floor: bool) {
+    #[test]
+    fn test_load_transaction_accounts_data_sizes() {
         let mut rng = rand::rng();
         let mut mock_bank = TestCallbacks::default();
 
-        mock_bank.feature_set.loaderv3_programdata_size_floor = loaderv3_programdata_size_floor;
-
         // arbitrary accounts
         for _ in 0..128 {
-            let account = AccountSharedData::create_from_existing_shared_data(
+            let account = AccountSharedData::new_with_shared_data(
                 1,
                 Arc::new(vec![0; rng.random_range(0..128)]),
-                Pubkey::new_unique(),
+                &Pubkey::new_unique(),
                 rng.random(),
-                u64::MAX,
             );
             mock_bank.accounts_map.insert(Pubkey::new_unique(), account);
         }
@@ -2464,12 +2311,11 @@ mod tests {
         let mut fee_payers = vec![];
         for _ in 0..8 {
             let fee_payer = Pubkey::new_unique();
-            let account = AccountSharedData::create_from_existing_shared_data(
+            let account = AccountSharedData::new_with_shared_data(
                 LAMPORTS_PER_SOL,
                 Arc::new(vec![0; rng.random_range(0..32)]),
-                system_program::id(),
+                &system_program::id(),
                 rng.random(),
-                u64::MAX,
             );
             mock_bank.accounts_map.insert(fee_payer, account);
             fee_payers.push(fee_payer);
@@ -2481,12 +2327,11 @@ mod tests {
         for loader in PROGRAM_OWNERS {
             for _ in 0..16 {
                 let program_id = Pubkey::new_unique();
-                let mut account = AccountSharedData::create_from_existing_shared_data(
+                let mut account = AccountSharedData::new_with_shared_data(
                     1,
                     Arc::new(vec![0; rng.random_range(0..512)]),
-                    *loader,
+                    loader,
                     rng.random(),
-                    u64::MAX,
                 );
 
                 // give half loaderv3 accounts (if they're long enough) a valid programdata
@@ -2499,26 +2344,20 @@ mod tests {
                     let has_programdata = rng.random();
 
                     if has_programdata {
-                        let programdata_account =
-                            AccountSharedData::create_from_existing_shared_data(
-                                1,
-                                Arc::new(vec![0; rng.random_range(0..512)]),
-                                *loader,
-                                rng.random(),
-                                u64::MAX,
-                            );
+                        let programdata_account = AccountSharedData::new_with_shared_data(
+                            1,
+                            Arc::new(vec![0; rng.random_range(0..512)]),
+                            loader,
+                            rng.random(),
+                        );
                         programdata_tracker.insert(
                             program_id,
                             (
                                 programdata_address,
-                                if loaderv3_programdata_size_floor {
-                                    programdata_account
-                                        .data()
-                                        .len()
-                                        .max(UpgradeableLoaderState::size_of_programdata_metadata())
-                                } else {
-                                    programdata_account.data().len()
-                                },
+                                programdata_account
+                                    .data()
+                                    .len()
+                                    .max(UpgradeableLoaderState::size_of_programdata_metadata()),
                             ),
                         );
                         mock_bank
@@ -2528,7 +2367,7 @@ mod tests {
                     }
 
                     if has_programdata || rng.random() {
-                        if !has_programdata && loaderv3_programdata_size_floor {
+                        if !has_programdata {
                             programdata_tracker.insert(
                                 program_id,
                                 (
@@ -2637,7 +2476,6 @@ mod tests {
                 },
                 &mut loaded_transaction_data_size,
                 &mut TransactionErrorMetrics::default(),
-                &Rent::default(),
             )
             .unwrap();
 
