@@ -4,6 +4,54 @@ This file tracks StreamingFast-specific changes to this fork of
 [anza-xyz/agave](https://github.com/anza-xyz/agave). Upstream changes are documented in
 [CHANGELOG.md](CHANGELOG.md).
 
+## v5.0.0-alpha.2-fh3.0
+
+> [!WARNING]
+> Agave 5.0 is an alpha of a new major line, built from Agave's `master` branch. It runs
+> Alpenglow consensus only: it cannot follow a cluster that has not activated `alpenglow`.
+
+### Changed
+
+- Merged upstream `v5.0.0-alpha.2`, which brings in the 288 commits of Agave's `master` branch
+  since the `v4.5` branch was cut. The 30 conflicts all came from `v4.5` backports whose original
+  commits are part of `v5.0.0-alpha.2`, and were resolved to the upstream version. The tree
+  differs from upstream by the same files as `v4.5.0-rc.1-fh3.0`.
+
+- The Geyser plugin interface moves from `agave-geyser-plugin-interface` `6.0.0` to `8.0.0`
+  (#16974, #16779, #16158). Account updates are sent as `ReplicaAccountInfoV5` (`V0_0_5`, no
+  `rent_epoch`), and transactions as `ReplicaTransactionInfoV5` (`V0_0_5`, no `is_vote`). Plugins
+  get a new `notify_bank_creation` callback, and `Dead` now comes through `update_bank_status`.
+  A plugin that does not handle the `V0_0_5` versions receives no transaction: use
+  firehose-geyser-plugin `v5.0.0-alpha.2-fh3.0` or later.
+
+- The vote account filter in `geyser-plugin-manager/src/accounts_update_notifier.rs` is kept
+  as is. Upstream rewrote the notifier around `ReplicaAccountInfoV5` and bank IDs, and the filter
+  still applies to both account update paths (bank and snapshot restore).
+
+- Rust toolchain stays at `1.99.1`.
+
+### Changes to block content
+
+- `TransactionStatusMeta` has a new `loaded_accounts_data_size` field (#16216). Agave stores it
+  in the ledger and returns it from RPC, but the Geyser notification does not carry it, so
+  Firehose blocks do not have it.
+
+- TowerBFT is removed (#16595 and related commits): Confirmed and Rooted come from Alpenglow only, and
+  the vote program rejects every TowerBFT vote instruction, whatever the status of
+  `deprecate_legacy_vote_ixs` (#16828). Such a transaction fails with `InvalidInstructionData`.
+
+### Feature activations
+
+- Added `raise_block_limit_200ms_60m`, `_70m`, `_80m`, `_90m` and `_100m` (SIMD-0698, block
+  compute limit) and `increase_tx_v1_account_lock_limit_128`. `increase_tx_v1_account_lock_limit`
+  is renamed `increase_tx_v1_account_lock_limit_96` with the same ID. None of them is activated
+  on any cluster, and none changes the block's shape.
+
+- Agave no longer checks `raise_block_limits_to_100m`, `custom_commission_collector`,
+  `relax_post_exec_min_balance_check`, `loaderv3_programdata_size_floor` and
+  `deprecate_legacy_vote_ixs`. All but the last are active on mainnet-beta, testnet and devnet,
+  so their behavior is unchanged there.
+
 ## v4.5.0-rc.1-fh3.0
 
 > [!NOTE]
