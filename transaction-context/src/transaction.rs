@@ -16,7 +16,10 @@ use {
     solana_instruction_error::InstructionError,
     solana_instructions_sysvar as instructions,
     solana_rent::Rent,
-    solana_sbpf::memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
+    solana_sbpf::{
+        memory_region::{AccessType, AccessViolationHandler, MemoryRegion},
+        vm::ContextObject,
+    },
     std::{borrow::Cow, cell::Cell, rc::Rc},
 };
 use {
@@ -682,7 +685,8 @@ impl<'ix_data> TransactionContext<'ix_data> {
     ) -> AccessViolationHandler {
         let accounts = Rc::clone(&self.accounts);
         Box::new(
-            move |region: &mut MemoryRegion,
+            move |_context_object: &mut dyn ContextObject,
+                  region: &mut MemoryRegion,
                   address_space_reserved_for_account: u64,
                   access_type: AccessType,
                   vm_addr: u64,
@@ -910,8 +914,7 @@ mod tests {
         );
 
         // Now with the wrong data length.
-        let account =
-            AccountSharedData::new(rent_exempt_lamports, 0, &solana_sdk_ids::sysvar::id());
+        let account = AccountSharedData::empty(rent_exempt_lamports, &solana_sdk_ids::sysvar::id());
         assert_eq!(
             build_transaction_context(account).push(true),
             Err(InstructionError::AccountDataTooSmall),
@@ -1977,9 +1980,9 @@ mod access_violation_handler_tests {
         crate::MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION,
         solana_sbpf::{
             ebpf::MM_INPUT_START,
-            memory_region::MemoryMapping,
+            memory_region::{MemoryMapping, map_with_access_violation_handler},
             program::SBPFVersion,
-            vm::{Config, ContextObject},
+            vm::Config,
         },
         std::ptr::NonNull,
         test_case::test_case,
@@ -2093,10 +2096,13 @@ mod access_violation_handler_tests {
 
         /// A store of `len` bytes at offset `offset` of the account, as done by a program.
         fn store(&mut self, offset: usize, len: u64) -> bool {
-            let memory_mapping = unsafe { self.vm.active_mapping_ptr().as_mut() };
-            let result: Result<_, _> = memory_mapping
-                .map_with_access_violation_handler(AccessType::Store, VADDR + offset as u64, len)
-                .into();
+            let result: Result<_, _> = map_with_access_violation_handler(
+                &mut self.vm,
+                AccessType::Store,
+                VADDR + offset as u64,
+                len,
+            )
+            .into();
             self.assert_region_matches_account();
             result.is_ok()
         }

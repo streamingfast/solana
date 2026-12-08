@@ -33,7 +33,6 @@ struct AccountSharedFields {
 #[derive(Debug, PartialEq)]
 #[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
 struct AccountPrivateFields {
-    rent_epoch: u64,
     executable: bool,
     payload: Arc<Vec<u8>>,
 }
@@ -42,6 +41,15 @@ struct AccountPrivateFields {
 impl AccountPrivateFields {
     fn payload_len(&self) -> usize {
         self.payload.len()
+    }
+
+    fn into_account_shared_data(self, shared_fields: &AccountSharedFields) -> AccountSharedData {
+        AccountSharedData::new_with_shared_data(
+            shared_fields.lamports,
+            self.payload,
+            &shared_fields.owner,
+            self.executable,
+        )
     }
 }
 
@@ -71,18 +79,20 @@ impl ReadableAccount for TransactionAccountView<'_> {
     }
 
     fn rent_epoch(&self) -> u64 {
-        self.private_fields.rent_epoch
+        u64::MAX
     }
 }
 
-#[cfg(not(any(target_arch = "bpf", target_arch = "sbf")))]
+#[cfg(all(
+    not(any(target_arch = "bpf", target_arch = "sbf")),
+    feature = "dev-context-only-utils"
+))]
 impl PartialEq<AccountSharedData> for TransactionAccountView<'_> {
     fn eq(&self, other: &AccountSharedData) -> bool {
         other.lamports() == self.lamports()
             && other.data() == self.data()
             && other.owner() == self.owner()
             && other.executable() == self.executable()
-            && other.rent_epoch() == self.rent_epoch()
     }
 }
 
@@ -221,7 +231,7 @@ impl ReadableAccount for TransactionAccountViewMut<'_> {
     }
 
     fn rent_epoch(&self) -> u64 {
-        self.private_fields.rent_epoch
+        u64::MAX
     }
 }
 
@@ -247,9 +257,7 @@ impl WritableAccount for TransactionAccountViewMut<'_> {
         self.private_fields.executable = executable;
     }
 
-    fn set_rent_epoch(&mut self, epoch: u64) {
-        self.private_fields.rent_epoch = epoch;
-    }
+    fn set_rent_epoch(&mut self, _epoch: u64) {}
 }
 
 /// An account key and the matching account
@@ -294,7 +302,6 @@ impl TransactionAccounts {
                         ),
                     }),
                     UnsafeCell::new(AccountPrivateFields {
-                        rent_epoch: item.1.rent_epoch(),
                         executable: item.1.executable(),
                         payload: item.1.data_clone(),
                     }),
@@ -452,13 +459,7 @@ impl TransactionAccounts {
                 let private_fields = private_fields_cell.into_inner();
                 (
                     shared_fields.key,
-                    AccountSharedData::create_from_existing_shared_data(
-                        shared_fields.lamports,
-                        private_fields.payload,
-                        shared_fields.owner,
-                        private_fields.executable,
-                        private_fields.rent_epoch,
-                    ),
+                    private_fields.into_account_shared_data(&shared_fields),
                 )
             })
             .collect()
@@ -473,13 +474,7 @@ impl TransactionAccounts {
             .map(|(shared_fields_cell, private_fields_cell)| {
                 let shared_fields = shared_fields_cell.into_inner();
                 let private_fields = private_fields_cell.into_inner();
-                AccountSharedData::create_from_existing_shared_data(
-                    shared_fields.lamports,
-                    private_fields.payload,
-                    shared_fields.owner,
-                    private_fields.executable,
-                    private_fields.rent_epoch,
-                )
+                private_fields.into_account_shared_data(&shared_fields)
             })
             .collect()
     }

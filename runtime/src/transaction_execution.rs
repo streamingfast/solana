@@ -1,12 +1,10 @@
 use {
     crate::{
         bank::{Bank, BankId, TransactionBalancesSet},
-        bank_utils,
         dependency_tracker::DependencyTracker,
         prioritization_fee_cache::PrioritizationFeeCache,
         transaction_balances::compile_collected_balances,
         transaction_batch::TransactionBatch,
-        vote_sender_types::{ReplayVoteSendType, ReplayVoteSender},
     },
     log::{trace, warn},
     solana_clock::Slot,
@@ -53,7 +51,6 @@ pub enum TransactionStatusMessage {
     Freeze(Arc<Bank>),
     Rooted {
         slot: Slot,
-        bank_id: BankId,
     },
     PurgeTransactionHistory {
         slot: Slot,
@@ -107,8 +104,6 @@ pub fn execute_batch<'a>(
     batch: &'a TransactionBatchWithIndexes<impl TransactionWithMeta>,
     bank: &'a Arc<Bank>,
     transaction_status_sender: Option<&'a TransactionStatusSender>,
-    replay_vote_sender: Option<&'a ReplayVoteSender>,
-    replay_vote_send_type: ReplayVoteSendType,
     timings: &'a mut ExecuteTimings,
     log_messages_bytes_limit: Option<usize>,
     prioritization_fee_cache: Option<&'a PrioritizationFeeCache>,
@@ -143,13 +138,6 @@ pub fn execute_batch<'a>(
     timings.saturating_add_in_place(
         ExecuteTimingType::CheckBlockLimitsUs,
         check_block_costs_elapsed.as_us(),
-    );
-
-    bank_utils::find_and_send_votes(
-        batch.sanitized_transactions(),
-        &commit_results,
-        replay_vote_sender,
-        replay_vote_send_type,
     );
 
     if let Some(prioritization_fee_cache) = prioritization_fee_cache {
@@ -315,10 +303,10 @@ impl TransactionStatusSender {
     }
 
     pub fn send_transaction_status_rooted_message(&self, bank: &Arc<Bank>) {
-        if let Err(e) = self.sender.send(TransactionStatusMessage::Rooted {
-            slot: bank.slot(),
-            bank_id: bank.bank_id(),
-        }) {
+        if let Err(e) = self
+            .sender
+            .send(TransactionStatusMessage::Rooted { slot: bank.slot() })
+        {
             let slot = bank.slot();
             warn!("Slot {slot} transaction_status send rooted message failed: {e:?}");
         }
@@ -548,8 +536,6 @@ mod tests {
                 sender,
                 dependency_tracker: None,
             }),
-            None,
-            ReplayVoteSendType::VerifiedExecuted,
             &mut timing,
             None,
             None,

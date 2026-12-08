@@ -7,6 +7,7 @@
 
 use {
     agave_feature_set::FeatureSet,
+    agave_shred_wire_format::constants::{CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK},
     agave_transaction_view::transaction_view::SanitizedTransactionView,
     agave_votor_messages::migration::MigrationStatus,
     prost::Message,
@@ -24,7 +25,7 @@ use {
         blockstore::{Blockstore, BlockstoreInsertionMetrics, PurgeType},
         blockstore_processor::{set_alpenglow_ticks, verify_ticks},
         shred::{
-            CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, Shred,
+            Shred,
             filter::{ShredFilterContext, ShredRecoveryContext, new_dummy_retransmit_sender},
             wire,
         },
@@ -40,7 +41,6 @@ use {
     solana_svm::conformance::fd_hash::fd_hash_or_zero,
     solana_transaction::sanitized::MessageHash,
     std::{
-        borrow::Cow,
         cell::{Cell, RefCell},
         collections::{BTreeMap, HashMap},
         ffi::c_int,
@@ -168,9 +168,14 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
     let mut metrics = BlockstoreInsertionMetrics::default();
     // Blockstore stores duplicate proofs at insert time.
     let handle_duplicate = |_| {};
+
+    let mut slots: Vec<Slot> = parsed.iter().map(Shred::slot).collect();
+    slots.sort_unstable();
+    slots.dedup();
+
     let shreds_iter = parsed
-        .iter()
-        .map(|shred| (Cow::Borrowed(shred), /*is_repaired:*/ false));
+        .into_iter()
+        .map(|shred| (shred, /*is_repaired:*/ false));
     let _ = blockstore.insert_shreds_handle_duplicate(
         shreds_iter,
         false, // is_trusted: keep dedup + integrity checks
@@ -178,10 +183,6 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
         &handle_duplicate,
         &mut metrics,
     );
-
-    let mut slots: Vec<Slot> = parsed.iter().map(Shred::slot).collect();
-    slots.sort_unstable();
-    slots.dedup();
 
     // Replay only reaches a slot whose parent chain is connected to the root
     // through full slots; the other slots are held unverified.  FEC sets are
@@ -231,7 +232,6 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
                 Ok(view) => RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
                     view,
                     MessageHash::Compute,
-                    None,
                 )
                 .is_err(),
                 Err(_) => true,
@@ -241,7 +241,16 @@ pub fn execute_shred_parse(ctx: &ShredParseContext) -> ShredParseEffects {
             }
         }
         let mut tick_hash_count = 0u64;
-        if verify_ticks(&bank, &entries, is_full, &mut tick_hash_count, &migration).is_err() {
+        if verify_ticks(
+            &bank,
+            bank.tick_height(),
+            &entries,
+            is_full,
+            &mut tick_hash_count,
+            &migration,
+        )
+        .is_err()
+        {
             effects.block_parse_result = BlockParseResult::RejectedInvalidHeader as i32;
         }
     }

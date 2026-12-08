@@ -7,8 +7,6 @@
 #![allow(clippy::unnecessary_cast)]
 #![allow(clippy::uninlined_format_args)]
 
-#[cfg(any(feature = "sbf_c", all(feature = "sbf_rust", not(feature = "sbpf-v3"))))]
-use solana_account::state_traits::StateMutWincode as _;
 #[cfg(not(feature = "sbf_sanity_list"))]
 use solana_program_runtime::execution_budget::MAX_COMPUTE_UNIT_LIMIT;
 #[cfg(all(feature = "sbf_rust", feature = "sbpf-v3"))]
@@ -48,7 +46,6 @@ use {
     },
     solana_sbf_rust_realloc_dep::*,
     solana_sbf_rust_realloc_invoke_dep::*,
-    solana_sdk_ids::sysvar,
     solana_svm::conformance::programs::keyed_account_for_system_program,
     solana_svm_transaction::svm_message::SVMStaticMessage,
     solana_svm_type_overrides::rand,
@@ -63,12 +60,11 @@ use {
 };
 #[cfg(any(feature = "sbf_c", feature = "sbf_rust"))]
 use {
-    solana_account::{Account, AccountSharedData},
+    solana_account::{Account, AccountSharedData, state_traits::StateMutWincode as _},
     solana_instruction::{AccountMeta, Instruction},
     solana_instruction_error::InstructionError,
     solana_keypair::Keypair,
     solana_message::{Message, inner_instruction::InnerInstruction},
-    solana_program_runtime::sysvar_cache::SysvarCache,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
     solana_runtime::{
@@ -78,16 +74,12 @@ use {
         loader_utils::create_program,
     },
     solana_sbf_rust_invoke_dep::*,
-    solana_sdk_ids::sysvar::clock,
-    solana_sdk_ids::sysvar::rent,
+    solana_sdk_ids::sysvar::{self, clock, rent},
     solana_sdk_ids::{bpf_loader, bpf_loader_deprecated, bpf_loader_upgradeable},
     solana_signer::Signer,
     solana_svm::conformance::{
         instr::{context::InstrContext, harness::execute_instr},
-        programs::{
-            add_program_to_program_cache, keyed_account_for_bpf_loader_program,
-            new_program_cache_with_builtins,
-        },
+        programs::keyed_account_for_bpf_loader_program,
     },
     solana_svm::{
         transaction_commit_result::{CommittedTransaction, TransactionCommitResult},
@@ -113,27 +105,6 @@ fn load_program_elf(program_name: &str) -> Vec<u8> {
     data
 }
 
-#[cfg(any(feature = "sbf_c", feature = "sbf_rust"))]
-fn default_program_cache() -> solana_program_runtime::loaded_programs::ProgramCacheForTxBatch {
-    new_program_cache_with_builtins(/* slot */ 1)
-}
-
-fn default_program_cache_with_program(
-    program_id: &Pubkey,
-    program_elf: &[u8],
-    feature_set: &SVMFeatureSet,
-) -> solana_program_runtime::loaded_programs::ProgramCacheForTxBatch {
-    let mut program_cache = default_program_cache();
-    add_program_to_program_cache(
-        &mut program_cache,
-        program_id,
-        &bpf_loader_upgradeable::id(),
-        program_elf,
-        feature_set,
-    );
-    program_cache
-}
-
 /// Add a number of accounts with mixed sizes and roles.
 #[cfg(feature = "sbf_rust")]
 #[allow(clippy::arithmetic_side_effects)]
@@ -147,7 +118,10 @@ fn add_mixed_accounts(
         let pubkey = Pubkey::new_unique();
 
         // Mixed account sizes.
-        accounts.push((pubkey, Account::new(0, 100 + (i * 50), owner)));
+        accounts.push((
+            pubkey,
+            Account::new_with_data(0, vec![0; 100 + (i * 50)], owner),
+        ));
 
         // Mixed account roles.
         if i % 2 == 0 {
@@ -168,21 +142,28 @@ fn upgradeable_program_accounts(program_id: &Pubkey, program_elf: &[u8]) -> Vec<
     .into()
 }
 
+/// The sysvars required by the harness. The Clock is past slot 0, so that
+/// programs deployed at slot 0 are visible.
 #[cfg(any(feature = "sbf_c", feature = "sbf_rust"))]
-fn default_sysvar_cache() -> SysvarCache {
-    let mut sysvar_cache = SysvarCache::default();
-    sysvar_cache.fill_missing_entries(|pubkey, callback| {
-        if pubkey == &rent::id() {
-            let rent = Rent::default();
-            let rent_data = wincode::serialize(&rent).unwrap();
-            callback(&rent_data);
-        } else if pubkey == &clock::id() {
-            let clock = solana_clock::Clock::default();
-            let clock_data = wincode::serialize(&clock).unwrap();
-            callback(&clock_data);
-        }
-    });
-    sysvar_cache
+fn default_sysvar_accounts() -> [(Pubkey, Account); 2] {
+    [
+        (
+            clock::id(),
+            Account::new_data(
+                1,
+                &solana_clock::Clock {
+                    slot: 1,
+                    ..solana_clock::Clock::default()
+                },
+                &sysvar::id(),
+            )
+            .unwrap(),
+        ),
+        (
+            rent::id(),
+            Account::new_data(1, &Rent::default(), &sysvar::id()).unwrap(),
+        ),
+    ]
 }
 
 #[cfg(any(feature = "sbf_c", feature = "sbf_rust"))]
@@ -369,10 +350,7 @@ fn test_program_sbf_sanity() {
 
         let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
         accounts.extend([(pubkey1, Account::default()), (pubkey2, Account::default())]);
-
-        let mut program_cache =
-            default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-        let sysvar_cache = default_sysvar_cache();
+        accounts.extend(default_sysvar_accounts());
 
         let context = InstrContext {
             feature_set,
@@ -381,7 +359,7 @@ fn test_program_sbf_sanity() {
             cu_avail: MAX_COMPUTE_UNIT_LIMIT as u64, // Widen to 1.4 M
         };
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         let result = match effects.result {
             Some(err) => Err(err),
@@ -420,12 +398,12 @@ fn test_program_sbf_loader_deprecated() {
         let feature_set = SVMFeatureSet::all_enabled();
 
         let pubkey = Pubkey::new_unique();
-        let accounts = vec![
+        let mut accounts = vec![
             (
                 program_id,
                 Account {
                     lamports: 1,
-                    data: vec![],
+                    data: program_elf,
                     owner: bpf_loader_deprecated::id(),
                     executable: true,
                     rent_epoch: u64::MAX,
@@ -433,23 +411,14 @@ fn test_program_sbf_loader_deprecated() {
             ),
             (pubkey, Account::default()),
         ];
-
-        let mut program_cache = default_program_cache();
-        add_program_to_program_cache(
-            &mut program_cache,
-            &program_id,
-            &bpf_loader_deprecated::id(),
-            &program_elf,
-            &feature_set,
-        );
-        let sysvar_cache = default_sysvar_cache();
+        accounts.extend(default_sysvar_accounts());
 
         let account_metas = vec![AccountMeta::new(pubkey, true)];
         let instruction = Instruction::new_with_bytes(program_id, &[255], account_metas);
 
         let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         assert!(effects.result.is_none());
     }
@@ -527,9 +496,6 @@ fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
         (authority_pubkey, Account::default()),
     ];
 
-    let mut program_cache = new_program_cache_with_builtins(0);
-    let sysvar_cache = default_sysvar_cache();
-
     // Build the deploy instruction (DeployWithMaxDataLen only, skip CreateAccount)
     #[allow(deprecated)]
     let instruction = loader_v3_instruction::deploy_with_max_program_len(
@@ -551,7 +517,7 @@ fn test_sol_alloc_free_no_longer_deployable_with_upgradeable_loader() {
     // in elf inside syscall table. In this case, `sol_alloc_free_` can't be
     // found in syscall table. Hence, the verification fails and the deployment
     // fails.
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert_eq!(effects.result, Some(InstructionError::InvalidAccountData));
 }
@@ -577,9 +543,6 @@ fn test_program_sbf_duplicate_accounts() {
         let program_elf = load_program_elf(program);
         let program_id = Pubkey::new_unique();
         let feature_set = SVMFeatureSet::all_enabled();
-        let mut program_cache =
-            default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-        let sysvar_cache = default_sysvar_cache();
 
         let payer_pubkey = Pubkey::new_unique();
         let payee_pubkey = Pubkey::new_unique();
@@ -592,12 +555,13 @@ fn test_program_sbf_duplicate_accounts() {
             AccountMeta::new(pubkey, false),
             AccountMeta::new(pubkey, false),
         ];
-        let program_accounts = upgradeable_program_accounts(&program_id, &program_elf);
+        let mut program_accounts = upgradeable_program_accounts(&program_id, &program_elf);
+        program_accounts.extend(default_sysvar_accounts());
 
-        let mut execute = |data: &[u8]| {
+        let execute = |data: &[u8]| {
             let mut accounts = program_accounts.clone();
             accounts.extend([
-                (payer_pubkey, Account::new(100, 0, &Pubkey::default())),
+                (payer_pubkey, Account::empty(100, &Pubkey::default())),
                 (
                     payee_pubkey,
                     Account::new_with_data(10, vec![0; 1], &program_id),
@@ -606,7 +570,7 @@ fn test_program_sbf_duplicate_accounts() {
             ]);
             let instruction = Instruction::new_with_bytes(program_id, data, account_metas.clone());
             let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
-            execute_instr(&context, &mut program_cache, &sysvar_cache)
+            execute_instr(&context)
         };
 
         let effects = execute(&[1]);
@@ -647,9 +611,9 @@ fn test_program_sbf_duplicate_accounts() {
             AccountMeta::new_readonly(pubkey, true),
             AccountMeta::new_readonly(program_id, false),
         ];
-        let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
+        let mut accounts = program_accounts.clone();
         accounts.extend([
-            (payer_pubkey, Account::new(100, 0, &Pubkey::default())),
+            (payer_pubkey, Account::empty(100, &Pubkey::default())),
             (
                 payee_pubkey,
                 Account::new_with_data(10, vec![0; 1], &program_id),
@@ -658,7 +622,7 @@ fn test_program_sbf_duplicate_accounts() {
         ]);
         let instruction = Instruction::new_with_bytes(program_id, &[7], account_metas);
         let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
         assert!(effects.result.is_none());
     }
 }
@@ -690,20 +654,17 @@ fn test_program_sbf_error_handling() {
 
         let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
         accounts.push((pubkey1, Account::default()));
-
-        let mut program_cache =
-            default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-        let sysvar_cache = default_sysvar_cache();
+        accounts.extend(default_sysvar_accounts());
 
         // Helper to execute an instruction with the given data byte.
-        let mut execute = |data: &[u8]| {
+        let execute = |data: &[u8]| {
             let account_metas = vec![AccountMeta::new(pubkey1, true)];
             let instruction = Instruction::new_with_bytes(program_id, data, account_metas);
 
             let context =
                 InstrContext::new_with_default_budget(feature_set, accounts.clone(), instruction);
 
-            execute_instr(&context, &mut program_cache, &sysvar_cache)
+            execute_instr(&context)
         };
 
         let effects = execute(&[1]);
@@ -776,10 +737,7 @@ fn test_return_data_and_log_data_syscall() {
         let pubkey = Pubkey::new_unique();
         let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
         accounts.push((pubkey, Account::default()));
-
-        let mut program_cache =
-            default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-        let sysvar_cache = default_sysvar_cache();
+        accounts.extend(default_sysvar_accounts());
 
         let account_metas = vec![AccountMeta::new(pubkey, true)];
         let instruction =
@@ -787,7 +745,7 @@ fn test_return_data_and_log_data_syscall() {
 
         let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         assert!(effects.result.is_none());
 
@@ -868,11 +826,11 @@ fn test_program_sbf_invoke_sanity() {
         // Covers the two `CREATE_ACCOUNT_LAMPORTS` CPIs and stays rent-exempt.
         let from_lamports = CREATE_ACCOUNT_LAMPORTS.saturating_mul(3);
         let from_keypair = Keypair::new();
-        let account = AccountSharedData::new(from_lamports, 0, &system_program::id());
+        let account = AccountSharedData::empty(from_lamports, &system_program::id());
         bank.store_account(&from_keypair.pubkey(), &account);
 
         let unexecutable_program_keypair = Keypair::new();
-        let account = AccountSharedData::new(1, 0, &bpf_loader::id());
+        let account = AccountSharedData::empty(1, &bpf_loader::id());
         bank.store_account(&unexecutable_program_keypair.pubkey(), &account);
 
         let noop_program_keypair = Keypair::new();
@@ -1387,7 +1345,7 @@ fn test_program_sbf_invoke_sanity() {
         }
 
         // Attempt to realloc into unauthorized address space
-        let account = AccountSharedData::new(from_lamports, 0, &system_program::id());
+        let account = AccountSharedData::empty(from_lamports, &system_program::id());
         bank.store_account(&from_keypair.pubkey(), &account);
         bank.store_account(&derived_key1, &AccountSharedData::default());
         let instruction = Instruction::new_with_bytes(
@@ -1450,26 +1408,10 @@ fn test_program_sbf_program_id_spoofing() {
         &spoof1_system_elf,
     ));
     accounts.extend([
-        (from_pubkey, Account::new(10, 0, &system_program::id())),
-        (to_pubkey, Account::new(0, 0, &system_program::id())),
+        (from_pubkey, Account::empty(10, &system_program::id())),
+        (to_pubkey, Account::empty(0, &system_program::id())),
     ]);
-
-    let mut program_cache = default_program_cache();
-    add_program_to_program_cache(
-        &mut program_cache,
-        &malicious_swap_pubkey,
-        &bpf_loader_upgradeable::id(),
-        &spoof1_elf,
-        &feature_set,
-    );
-    add_program_to_program_cache(
-        &mut program_cache,
-        &malicious_system_pubkey,
-        &bpf_loader_upgradeable::id(),
-        &spoof1_system_elf,
-        &feature_set,
-    );
-    let sysvar_cache = default_sysvar_cache();
+    accounts.extend(default_sysvar_accounts());
 
     let account_metas = vec![
         AccountMeta::new_readonly(system_program::id(), false),
@@ -1483,7 +1425,7 @@ fn test_program_sbf_program_id_spoofing() {
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert_eq!(
         effects.result,
@@ -1512,23 +1454,7 @@ fn test_program_sbf_caller_has_access_to_cpi_program() {
         &caller2_pubkey,
         &caller_access_elf,
     ));
-
-    let mut program_cache = default_program_cache();
-    add_program_to_program_cache(
-        &mut program_cache,
-        &caller_pubkey,
-        &bpf_loader_upgradeable::id(),
-        &caller_access_elf,
-        &feature_set,
-    );
-    add_program_to_program_cache(
-        &mut program_cache,
-        &caller2_pubkey,
-        &bpf_loader_upgradeable::id(),
-        &caller_access_elf,
-        &feature_set,
-    );
-    let sysvar_cache = default_sysvar_cache();
+    accounts.extend(default_sysvar_accounts());
 
     let account_metas = vec![
         AccountMeta::new_readonly(caller_pubkey, false),
@@ -1538,7 +1464,7 @@ fn test_program_sbf_caller_has_access_to_cpi_program() {
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert_eq!(effects.result, Some(InstructionError::MissingAccount));
 }
@@ -1556,11 +1482,8 @@ fn test_program_sbf_ro_modify() {
     let test_pubkey = Pubkey::new_unique();
     let mut accounts = vec![keyed_account_for_system_program()];
     accounts.extend(upgradeable_program_accounts(&program_id, &program_elf));
-    accounts.push((test_pubkey, Account::new(10, 0, &system_program::id())));
-
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
+    accounts.push((test_pubkey, Account::empty(10, &system_program::id())));
+    accounts.extend(default_sysvar_accounts());
 
     let account_metas = vec![
         AccountMeta::new_readonly(system_program::id(), false),
@@ -1574,7 +1497,7 @@ fn test_program_sbf_ro_modify() {
         let context =
             InstrContext::new_with_default_budget(feature_set, accounts.clone(), instruction);
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         assert_eq!(
             effects.result,
@@ -1594,13 +1517,11 @@ fn test_program_sbf_call_depth() {
     let feature_set = SVMFeatureSet::all_enabled();
     let compute_budget = ComputeBudget::new_with_defaults(false);
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
-    let program_accounts = upgradeable_program_accounts(&program_id, &program_elf);
+    let mut program_accounts = upgradeable_program_accounts(&program_id, &program_elf);
+    program_accounts.extend(default_sysvar_accounts());
 
-    let mut execute = |depth: usize| {
-        let instruction = Instruction::new_with_bincode(program_id, &depth, vec![]);
+    let execute = |depth: usize| {
+        let instruction = Instruction::new_with_wincode(program_id, &depth, vec![]);
 
         let context = InstrContext::new_with_default_budget(
             feature_set,
@@ -1608,7 +1529,7 @@ fn test_program_sbf_call_depth() {
             instruction,
         );
 
-        execute_instr(&context, &mut program_cache, &sysvar_cache)
+        execute_instr(&context)
     };
 
     let effects = execute(compute_budget.max_call_depth - 1);
@@ -1628,13 +1549,10 @@ fn test_program_sbf_compute_budget() {
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let accounts = upgradeable_program_accounts(&program_id, &program_elf);
+    let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
+    accounts.extend(default_sysvar_accounts());
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
-
-    let instruction = Instruction::new_with_bincode(program_id, &0, vec![]);
+    let instruction = Instruction::new_with_wincode(program_id, &0, vec![]);
 
     let context = InstrContext {
         feature_set,
@@ -1643,7 +1561,7 @@ fn test_program_sbf_compute_budget() {
         cu_avail: 0,
     };
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert_eq!(
         effects.result,
@@ -1695,19 +1613,16 @@ fn assert_instruction_count() {
     }
 
     let feature_set = SVMFeatureSet::all_enabled();
-    let sysvar_cache = default_sysvar_cache();
 
     println!("\n  {:36} expected actual  diff", "SBF program");
     for (program_name, expected_consumption) in programs.iter() {
         let program_elf = load_program_elf(program_name);
         let program_id = Pubkey::new_unique();
 
-        let mut program_cache =
-            default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-
         let account_pubkey = Pubkey::new_unique();
         let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
-        accounts.push((account_pubkey, Account::new(0, 0, &program_id)));
+        accounts.push((account_pubkey, Account::empty(0, &program_id)));
+        accounts.extend(default_sysvar_accounts());
 
         let instruction_accounts = vec![AccountMeta {
             pubkey: account_pubkey,
@@ -1718,7 +1633,7 @@ fn assert_instruction_count() {
 
         let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         let consumption = context.cu_avail.saturating_sub(effects.cu_avail);
         let diff: i64 = consumption as i64 - *expected_consumption as i64;
@@ -1807,16 +1722,13 @@ fn test_program_sbf_r2_instruction_data_pointer(num_accounts: usize, input_data_
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
-
     let mut accounts = Vec::new();
     let mut account_metas = Vec::new();
 
     add_mixed_accounts(&mut accounts, &mut account_metas, &program_id, num_accounts);
 
     accounts.extend(upgradeable_program_accounts(&program_id, &program_elf));
+    accounts.extend(default_sysvar_accounts());
 
     // The provided instruction data will be set to the return data.
     let input_data: Vec<u8> = (0..input_data_len).map(|i| (i % 256) as u8).collect();
@@ -1825,7 +1737,7 @@ fn test_program_sbf_r2_instruction_data_pointer(num_accounts: usize, input_data_
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert!(effects.result.is_none());
     assert_eq!(input_data, effects.return_data);
@@ -2330,33 +2242,22 @@ fn test_program_sbf_disguised_as_sbf_loader() {
             ..SVMFeatureSet::all_enabled()
         };
 
-        let mut program_cache = default_program_cache();
-        add_program_to_program_cache(
-            &mut program_cache,
-            &program_id,
-            &bpf_loader::id(),
-            &program_elf,
-            &feature_set,
-        );
-        let sysvar_cache = default_sysvar_cache();
-
         let account_metas = vec![AccountMeta::new_readonly(program_id, false)];
         let instruction = Instruction::new_with_bytes(bpf_loader::id(), &[1], account_metas);
 
-        let context = InstrContext::new_with_default_budget(
-            feature_set,
-            vec![
-                keyed_account_for_bpf_loader_program(),
-                solana_program_binaries::bpf_loader_program_account(
-                    &program_id,
-                    &program_elf,
-                    &Rent::default(),
-                ),
-            ],
-            instruction,
-        );
+        let mut accounts = vec![
+            keyed_account_for_bpf_loader_program(),
+            solana_program_binaries::bpf_loader_program_account(
+                &program_id,
+                &program_elf,
+                &Rent::default(),
+            ),
+        ];
+        accounts.extend(default_sysvar_accounts());
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
+
+        let effects = execute_instr(&context);
         assert_eq!(effects.result, Some(InstructionError::UnsupportedProgramId));
     }
 }
@@ -2371,17 +2272,6 @@ fn test_program_reads_from_program_account() {
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let mut program_cache = default_program_cache();
-    add_program_to_program_cache(
-        &mut program_cache,
-        &program_id,
-        &bpf_loader::id(),
-        &program_elf,
-        &feature_set,
-    );
-
-    let sysvar_cache = default_sysvar_cache();
-
     // Loader V2 (bpf_loader) stores the raw ELF in the program account.
     let program_account = Account {
         lamports: 1,
@@ -2394,13 +2284,12 @@ fn test_program_reads_from_program_account() {
     let account_metas = vec![AccountMeta::new_readonly(program_id, false)];
     let instruction = Instruction::new_with_bytes(program_id, &program_elf[..48], account_metas);
 
-    let context = InstrContext::new_with_default_budget(
-        feature_set,
-        vec![(program_id, program_account)],
-        instruction,
-    );
+    let mut accounts = vec![(program_id, program_account)];
+    accounts.extend(default_sysvar_accounts());
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
+
+    let effects = execute_instr(&context);
     assert!(effects.result.is_none());
 }
 
@@ -2413,16 +2302,6 @@ fn test_program_sbf_c_dup() {
     let program_id = Pubkey::new_unique();
 
     let feature_set = SVMFeatureSet::all_enabled();
-    let mut program_cache = default_program_cache();
-    add_program_to_program_cache(
-        &mut program_cache,
-        &program_id,
-        &bpf_loader_upgradeable::id(),
-        &program_elf,
-        &feature_set,
-    );
-
-    let sysvar_cache = default_sysvar_cache();
 
     let account_address = Pubkey::new_unique();
     let account =
@@ -2436,9 +2315,10 @@ fn test_program_sbf_c_dup() {
 
     let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
     accounts.push((account_address, account));
+    accounts.extend(default_sysvar_accounts());
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
     assert!(effects.result.is_none());
 }
 
@@ -2618,16 +2498,13 @@ fn test_program_sbf_ro_account_modify() {
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
-
     let argument_pubkey = Pubkey::new_unique();
     let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
     accounts.push((
         argument_pubkey,
         Account::new_with_data(42, vec![0; 100], &program_id),
     ));
+    accounts.extend(default_sysvar_accounts());
 
     let account_metas = vec![
         AccountMeta::new_readonly(argument_pubkey, false),
@@ -2640,7 +2517,7 @@ fn test_program_sbf_ro_account_modify() {
         let context =
             InstrContext::new_with_default_budget(feature_set, accounts.clone(), instruction);
 
-        let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+        let effects = execute_instr(&context);
 
         assert_eq!(effects.result, Some(InstructionError::ReadonlyDataModified));
     }
@@ -2661,93 +2538,109 @@ fn test_program_sbf_realloc() {
 
     let mint_pubkey = mint_keypair.pubkey();
     let signer = &[&mint_keypair];
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_realloc",
-        );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_realloc",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
 
-        let mut bump = 0;
-        let keypair = Keypair::new();
-        let pubkey = keypair.pubkey();
-        let account = AccountSharedData::new_with_data(START_BALANCE, vec![0; 5], &program_id);
-        bank.store_account(&pubkey, &account);
+    let mut bump = 0;
+    let keypair = Keypair::new();
+    let pubkey = keypair.pubkey();
+    let account = AccountSharedData::new_with_data(START_BALANCE, vec![0; 5], &program_id);
+    bank.store_account(&pubkey, &account);
 
-        // Realloc RO account
-        let mut instruction = realloc(&program_id, &pubkey, 0, &mut bump);
-        instruction.accounts[0].is_writable = false;
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            instruction,
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::ReadonlyDataModified)
-        );
-
-        // Realloc account to overflow
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc(&program_id, &pubkey, usize::MAX, &mut bump),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
-        );
-
-        // Realloc account to 0
+    // Realloc RO account
+    let mut instruction = realloc(&program_id, &pubkey, 0, &mut bump);
+    instruction.accounts[0].is_writable = false;
+    assert_eq!(
         bank_client
             .send_and_confirm_message(
                 signer,
                 Message::new(
                     &[
-                        realloc(&program_id, &pubkey, 0, &mut bump),
+                        instruction,
                         ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
                         ),
                     ],
                     Some(&mint_pubkey),
                 ),
             )
-            .unwrap();
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(0, data.len());
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ReadonlyDataModified)
+    );
 
-        // Realloc account to max then undo
+    // Realloc account to overflow
+    assert_eq!(
+        bank_client
+            .send_and_confirm_message(
+                signer,
+                Message::new(
+                    &[
+                        realloc(&program_id, &pubkey, usize::MAX, &mut bump),
+                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
+                        ),
+                    ],
+                    Some(&mint_pubkey),
+                ),
+            )
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
+    );
+
+    // Realloc account to 0
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    realloc(&program_id, &pubkey, 0, &mut bump),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(0, data.len());
+
+    // Realloc account to max then undo
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    realloc_extend_and_undo(
+                        &program_id,
+                        &pubkey,
+                        MAX_PERMITTED_DATA_INCREASE,
+                        &mut bump,
+                    ),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(0, data.len());
+
+    // Realloc account to max + 1 then undo
+    assert_eq!(
         bank_client
             .send_and_confirm_message(
                 signer,
@@ -2756,7 +2649,59 @@ fn test_program_sbf_realloc() {
                         realloc_extend_and_undo(
                             &program_id,
                             &pubkey,
+                            MAX_PERMITTED_DATA_INCREASE + 1,
+                            &mut bump,
+                        ),
+                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
+                        ),
+                    ],
+                    Some(&mint_pubkey),
+                ),
+            )
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
+    );
+
+    // Realloc to max + 1
+    assert_eq!(
+        bank_client
+            .send_and_confirm_message(
+                signer,
+                Message::new(
+                    &[
+                        realloc(
+                            &program_id,
+                            &pubkey,
+                            MAX_PERMITTED_DATA_INCREASE + 1,
+                            &mut bump
+                        ),
+                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
+                        ),
+                    ],
+                    Some(&mint_pubkey),
+                ),
+            )
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
+    );
+
+    // Realloc to max length in max increase increments
+    for i in 0..MAX_PERMITTED_DATA_LENGTH as usize / MAX_PERMITTED_DATA_INCREASE {
+        let mut bump = i as u64;
+        bank_client
+            .send_and_confirm_message(
+                signer,
+                Message::new(
+                    &[
+                        realloc_extend_and_fill(
+                            &program_id,
+                            &pubkey,
                             MAX_PERMITTED_DATA_INCREASE,
+                            1,
                             &mut bump,
                         ),
                         ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
@@ -2768,152 +2713,119 @@ fn test_program_sbf_realloc() {
             )
             .unwrap();
         let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(0, data.len());
+        assert_eq!((i + 1) * MAX_PERMITTED_DATA_INCREASE, data.len());
+    }
+    for i in 0..data.len() {
+        assert_eq!(data[i], 1);
+    }
 
-        // Realloc account to max + 1 then undo
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc_extend_and_undo(
-                                &program_id,
-                                &pubkey,
-                                MAX_PERMITTED_DATA_INCREASE + 1,
-                                &mut bump,
-                            ),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
-        );
-
-        // Realloc to max + 1
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc(
-                                &program_id,
-                                &pubkey,
-                                MAX_PERMITTED_DATA_INCREASE + 1,
-                                &mut bump
-                            ),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
-        );
-
-        // Realloc to max length in max increase increments
-        for i in 0..MAX_PERMITTED_DATA_LENGTH as usize / MAX_PERMITTED_DATA_INCREASE {
-            let mut bump = i as u64;
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc_extend_and_fill(
-                                &program_id,
-                                &pubkey,
-                                MAX_PERMITTED_DATA_INCREASE,
-                                1,
-                                &mut bump,
-                            ),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap();
-            let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-            assert_eq!((i + 1) * MAX_PERMITTED_DATA_INCREASE, data.len());
-        }
-        for i in 0..data.len() {
-            assert_eq!(data[i], 1);
-        }
-
-        // and one more time should fail
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc_extend(
-                                &program_id,
-                                &pubkey,
-                                MAX_PERMITTED_DATA_INCREASE,
-                                &mut bump
-                            ),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    )
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
-        );
-
-        // Realloc to 6 bytes
+    // and one more time should fail
+    assert_eq!(
         bank_client
             .send_and_confirm_message(
                 signer,
                 Message::new(
                     &[
-                        realloc(&program_id, &pubkey, 6, &mut bump),
+                        realloc_extend(
+                            &program_id,
+                            &pubkey,
+                            MAX_PERMITTED_DATA_INCREASE,
+                            &mut bump
+                        ),
                         ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
                         ),
                     ],
                     Some(&mint_pubkey),
-                ),
+                )
             )
-            .unwrap();
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(6, data.len());
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::InvalidRealloc)
+    );
 
-        // Extend by 2 bytes and write a u64. This ensures that we can do writes that span the original
-        // account length (6 bytes) and the realloc data (2 bytes).
-        bank_client
-            .send_and_confirm_message(
-                signer,
-                Message::new(
-                    &[
-                        extend_and_write_u64(&program_id, &pubkey, 0x1122334455667788),
-                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
-                        ),
-                    ],
-                    Some(&mint_pubkey),
-                ),
-            )
-            .unwrap();
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(8, data.len());
-        assert_eq!(0x1122334455667788, unsafe { *data.as_ptr().cast::<u64>() });
+    // Realloc to 6 bytes
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    realloc(&program_id, &pubkey, 6, &mut bump),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(6, data.len());
 
-        // Realloc to 0
+    // Extend by 2 bytes and write a u64. This ensures that we can do writes that span the original
+    // account length (6 bytes) and the realloc data (2 bytes).
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    extend_and_write_u64(&program_id, &pubkey, 0x1122334455667788),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(8, data.len());
+    assert_eq!(0x1122334455667788, unsafe { *data.as_ptr().cast::<u64>() });
+
+    // Realloc to 0
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    realloc(&program_id, &pubkey, 0, &mut bump),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(0, data.len());
+
+    // Realloc and assign
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    Instruction::new_with_bytes(
+                        program_id,
+                        &[REALLOC_AND_ASSIGN],
+                        vec![AccountMeta::new(pubkey, false)],
+                    ),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let account = bank.get_account(&pubkey).unwrap();
+    assert_eq!(&solana_system_interface::program::id(), account.owner());
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(MAX_PERMITTED_DATA_INCREASE, data.len());
+
+    // Realloc to 0 with wrong owner
+    assert_eq!(
         bank_client
             .send_and_confirm_message(
                 signer,
@@ -2921,88 +2833,19 @@ fn test_program_sbf_realloc() {
                     &[
                         realloc(&program_id, &pubkey, 0, &mut bump),
                         ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
                         ),
                     ],
                     Some(&mint_pubkey),
                 ),
             )
-            .unwrap();
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(0, data.len());
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified)
+    );
 
-        // Realloc and assign
-        bank_client
-            .send_and_confirm_message(
-                signer,
-                Message::new(
-                    &[
-                        Instruction::new_with_bytes(
-                            program_id,
-                            &[REALLOC_AND_ASSIGN],
-                            vec![AccountMeta::new(pubkey, false)],
-                        ),
-                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
-                        ),
-                    ],
-                    Some(&mint_pubkey),
-                ),
-            )
-            .unwrap();
-        let account = bank.get_account(&pubkey).unwrap();
-        assert_eq!(&solana_system_interface::program::id(), account.owner());
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(MAX_PERMITTED_DATA_INCREASE, data.len());
-
-        // Realloc to 0 with wrong owner
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    signer,
-                    Message::new(
-                        &[
-                            realloc(&program_id, &pubkey, 0, &mut bump),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    ),
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified)
-        );
-
-        // realloc and assign to self via cpi
-        assert_eq!(
-            bank_client
-                .send_and_confirm_message(
-                    &[&mint_keypair, &keypair],
-                    Message::new(
-                        &[
-                            Instruction::new_with_bytes(
-                                program_id,
-                                &[REALLOC_AND_ASSIGN_TO_SELF_VIA_SYSTEM_PROGRAM],
-                                vec![
-                                    AccountMeta::new(pubkey, true),
-                                    AccountMeta::new(solana_system_interface::program::id(), false),
-                                ],
-                            ),
-                            ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                                LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
-                            ),
-                        ],
-                        Some(&mint_pubkey),
-                    )
-                )
-                .unwrap_err()
-                .unwrap(),
-            TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified)
-        );
-
-        // Assign to self and realloc via cpi
+    // realloc and assign to self via cpi
+    assert_eq!(
         bank_client
             .send_and_confirm_message(
                 &[&mint_keypair, &keypair],
@@ -3010,63 +2853,88 @@ fn test_program_sbf_realloc() {
                     &[
                         Instruction::new_with_bytes(
                             program_id,
-                            &[ASSIGN_TO_SELF_VIA_SYSTEM_PROGRAM_AND_REALLOC],
+                            &[REALLOC_AND_ASSIGN_TO_SELF_VIA_SYSTEM_PROGRAM],
                             vec![
                                 AccountMeta::new(pubkey, true),
                                 AccountMeta::new(solana_system_interface::program::id(), false),
                             ],
                         ),
                         ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST
                         ),
                     ],
                     Some(&mint_pubkey),
-                ),
+                )
             )
-            .unwrap();
-        let account = bank.get_account(&pubkey).unwrap();
-        assert_eq!(&program_id, account.owner());
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(2 * MAX_PERMITTED_DATA_INCREASE, data.len());
+            .unwrap_err()
+            .unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified)
+    );
 
-        // Realloc to 0
-        bank_client
-            .send_and_confirm_message(
-                signer,
-                Message::new(
-                    &[
-                        realloc(&program_id, &pubkey, 0, &mut bump),
-                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
-                        ),
-                    ],
-                    Some(&mint_pubkey),
-                ),
-            )
-            .unwrap();
-        let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
-        assert_eq!(0, data.len());
+    // Assign to self and realloc via cpi
+    bank_client
+        .send_and_confirm_message(
+            &[&mint_keypair, &keypair],
+            Message::new(
+                &[
+                    Instruction::new_with_bytes(
+                        program_id,
+                        &[ASSIGN_TO_SELF_VIA_SYSTEM_PROGRAM_AND_REALLOC],
+                        vec![
+                            AccountMeta::new(pubkey, true),
+                            AccountMeta::new(solana_system_interface::program::id(), false),
+                        ],
+                    ),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let account = bank.get_account(&pubkey).unwrap();
+    assert_eq!(&program_id, account.owner());
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(2 * MAX_PERMITTED_DATA_INCREASE, data.len());
 
-        // zero-init
-        bank_client
-            .send_and_confirm_message(
-                &[&mint_keypair, &keypair],
-                Message::new(
-                    &[
-                        Instruction::new_with_bytes(
-                            program_id,
-                            &[ZERO_INIT],
-                            vec![AccountMeta::new(pubkey, true)],
-                        ),
-                        ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
-                            LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
-                        ),
-                    ],
-                    Some(&mint_pubkey),
-                ),
-            )
-            .unwrap();
-    }
+    // Realloc to 0
+    bank_client
+        .send_and_confirm_message(
+            signer,
+            Message::new(
+                &[
+                    realloc(&program_id, &pubkey, 0, &mut bump),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
+    let data = bank_client.get_account_data(&pubkey).unwrap().unwrap();
+    assert_eq!(0, data.len());
+
+    // zero-init
+    bank_client
+        .send_and_confirm_message(
+            &[&mint_keypair, &keypair],
+            Message::new(
+                &[
+                    Instruction::new_with_bytes(
+                        program_id,
+                        &[ZERO_INIT],
+                        vec![AccountMeta::new(pubkey, true)],
+                    ),
+                    ComputeBudgetInstruction::set_loaded_accounts_data_size_limit(
+                        LOADED_ACCOUNTS_DATA_SIZE_LIMIT_FOR_TEST,
+                    ),
+                ],
+                Some(&mint_pubkey),
+            ),
+        )
+        .unwrap();
 }
 
 #[test]
@@ -3471,7 +3339,7 @@ fn test_program_sbf_realloc_invoke() {
     }
 
     // Realloc to max invoke max
-    let invoke_account = AccountSharedData::new(42, 0, &realloc_invoke_program_id);
+    let invoke_account = AccountSharedData::empty(42, &realloc_invoke_program_id);
     bank.store_account(&invoke_pubkey, &invoke_account);
     assert_eq!(
         bank_client
@@ -3507,7 +3375,7 @@ fn test_program_sbf_realloc_invoke() {
         (MAX_PERMITTED_DATA_INCREASE, 1, false),
         (1, MAX_PERMITTED_DATA_INCREASE, false),
     ] {
-        let invoke_account = AccountSharedData::new(100_000_000, 0, &realloc_invoke_program_id);
+        let invoke_account = AccountSharedData::empty(100_000_000, &realloc_invoke_program_id);
         bank.store_account(&invoke_pubkey, &invoke_account);
         let mut instruction_data = vec![];
         instruction_data.extend_from_slice(&[INVOKE_REALLOC_TO_THEN_LOCAL_REALLOC_EXTEND, 1]);
@@ -3587,7 +3455,7 @@ fn test_program_sbf_realloc_invoke() {
     assert_eq!(data, &[0, 1, 2, 3, 4, 0, 0, 0, 0, 0]);
 
     // Realloc invoke max twice
-    let invoke_account = AccountSharedData::new(42, 0, &realloc_program_id);
+    let invoke_account = AccountSharedData::empty(42, &realloc_program_id);
     bank.store_account(&invoke_pubkey, &invoke_account);
     assert_eq!(
         bank_client
@@ -3689,7 +3557,7 @@ fn test_program_sbf_realloc_invoke() {
     // Realloc recursively and fill data
     let invoke_keypair = Keypair::new();
     let invoke_pubkey = invoke_keypair.pubkey().clone();
-    let invoke_account = AccountSharedData::new(START_BALANCE, 0, &realloc_invoke_program_id);
+    let invoke_account = AccountSharedData::empty(START_BALANCE, &realloc_invoke_program_id);
     bank.store_account(&invoke_pubkey, &invoke_account);
     let mut instruction_data = vec![];
     instruction_data.extend_from_slice(&[INVOKE_REALLOC_RECURSIVE, 1]);
@@ -3944,106 +3812,116 @@ fn test_program_sbf_inner_instruction_alignment_checks() {
 fn test_cpi_account_ownership_writability() {
     agave_logger::setup();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_with_default_rent(100_123_456_789);
+    let GenesisConfigInfo {
+        genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_default_rent(100_123_456_789);
 
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let invoke_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let invoked_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoked",
+    );
+    let realloc_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_realloc",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
 
-        bank.feature_set = Arc::new(feature_set);
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let invoke_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
-        );
-        let invoked_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoked",
-        );
-        let realloc_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_realloc",
-        );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+    let account_keypair = Keypair::new();
 
-        let account_keypair = Keypair::new();
+    let mint_pubkey = mint_keypair.pubkey();
+    let account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new(account_keypair.pubkey(), false),
+        AccountMeta::new_readonly(invoked_program_id, false),
+        AccountMeta::new_readonly(invoke_program_id, false),
+        AccountMeta::new_readonly(realloc_program_id, false),
+    ];
 
-        let mint_pubkey = mint_keypair.pubkey();
-        let account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new(account_keypair.pubkey(), false),
-            AccountMeta::new_readonly(invoked_program_id, false),
-            AccountMeta::new_readonly(invoke_program_id, false),
-            AccountMeta::new_readonly(realloc_program_id, false),
-        ];
-
-        for (account_size, byte_index) in [
-            (0, 0),                                   // first realloc byte
-            (0, MAX_PERMITTED_DATA_INCREASE - 1),     // last realloc byte
-            (2, 0),                                   // first data byte
-            (2, 1),                                   // last data byte
-            (2, 3),                                   // first realloc byte
-            (2, 2 + MAX_PERMITTED_DATA_INCREASE - 1), // last realloc byte
+    for (account_size, byte_index) in [
+        (0, 0),                                   // first realloc byte
+        (0, MAX_PERMITTED_DATA_INCREASE - 1),     // last realloc byte
+        (2, 0),                                   // first data byte
+        (2, 1),                                   // last data byte
+        (2, 3),                                   // first realloc byte
+        (2, 2 + MAX_PERMITTED_DATA_INCREASE - 1), // last realloc byte
+    ] {
+        for instruction_id in [
+            TEST_FORBID_WRITE_AFTER_OWNERSHIP_CHANGE_IN_CALLEE,
+            TEST_FORBID_WRITE_AFTER_OWNERSHIP_CHANGE_IN_CALLER,
         ] {
-            for instruction_id in [
-                TEST_FORBID_WRITE_AFTER_OWNERSHIP_CHANGE_IN_CALLEE,
-                TEST_FORBID_WRITE_AFTER_OWNERSHIP_CHANGE_IN_CALLER,
-            ] {
-                bank.register_unique_recent_blockhash_for_test();
-                let account = rent_exempt_account(account_size, &invoke_program_id);
-                bank.store_account(&account_keypair.pubkey(), &account);
-                let mut instruction_data = vec![instruction_id];
-                instruction_data.extend_from_slice(byte_index.to_le_bytes().as_ref());
+            bank.register_unique_recent_blockhash_for_test();
+            let account = rent_exempt_account(account_size, &invoke_program_id);
+            bank.store_account(&account_keypair.pubkey(), &account);
+            let mut instruction_data = vec![instruction_id];
+            instruction_data.extend_from_slice(byte_index.to_le_bytes().as_ref());
 
-                let instruction = Instruction::new_with_bytes(
-                    invoke_program_id,
-                    &instruction_data,
-                    account_metas.clone(),
-                );
+            let instruction = Instruction::new_with_bytes(
+                invoke_program_id,
+                &instruction_data,
+                account_metas.clone(),
+            );
 
-                let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-
-                if (byte_index as usize) < account_size || virtual_address_space_adjustments {
-                    assert_eq!(
-                        result.unwrap_err().unwrap(),
-                        TransactionError::InstructionError(
-                            0,
-                            InstructionError::ExternalAccountDataModified,
-                        )
-                    );
-                } else {
-                    // without virtual_address_space_adjustments, changes to the realloc padding
-                    // outside the account length are ignored
-                    assert!(result.is_ok(), "{result:?}");
-                }
-            }
+            let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+            assert_eq!(
+                result.unwrap_err().unwrap(),
+                TransactionError::InstructionError(
+                    0,
+                    InstructionError::ExternalAccountDataModified,
+                )
+            );
         }
-        // Test that the CPI code that updates `ref_to_len_in_vm` fails if we
-        // make it write to an invalid location. This is the first variant which
-        // correctly triggers ExternalAccountDataModified when virtual_address_space_adjustments is
-        // disabled. When virtual_address_space_adjustments is enabled this tests fails early
-        // because we move the account data pointer.
-        // TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE is able to make more
-        // progress when virtual_address_space_adjustments is on.
+    }
+    // Test that the CPI code that updates `ref_to_len_in_vm` fails if we
+    // make it write to an invalid location. This tests fails early
+    // because we move the account data pointer.
+    // TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE is able to make more progress.
+    let account = rent_exempt_account(0, &invoke_program_id);
+    bank.store_account(&account_keypair.pubkey(), &account);
+    let instruction_data = vec![
+        TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE_MOVING_DATA_POINTER,
+        42,
+        42,
+        42,
+    ];
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert_eq!(
+        result.unwrap_err().unwrap(),
+        // We move the data pointer, syscall_parameter_address_restrictions doesn't allow it
+        // anymore so it errors out earlier. See test_cpi_invalid_account_info_pointers.
+        TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete),
+    );
+
+    // We're going to try and make CPI write ref_to_len_in_vm into a 2nd
+    // account, so we add an extra one here.
+    let account2_keypair = Keypair::new();
+    let mut account_metas = account_metas.clone();
+    account_metas.push(AccountMeta::new(account2_keypair.pubkey(), false));
+
+    for target_account in [1, account_metas.len() as u8 - 1] {
+        // Similar to the test above where we try to make CPI write into account data.
         let account = rent_exempt_account(0, &invoke_program_id);
         bank.store_account(&account_keypair.pubkey(), &account);
+        let account = rent_exempt_account(0, &invoke_program_id);
+        bank.store_account(&account2_keypair.pubkey(), &account);
         let instruction_data = vec![
-            TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE_MOVING_DATA_POINTER,
-            42,
+            TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE,
+            target_account,
             42,
             42,
         ];
@@ -4052,63 +3930,30 @@ fn test_cpi_account_ownership_writability() {
             &instruction_data,
             account_metas.clone(),
         );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+        let message = Message::new(&[instruction], Some(&mint_pubkey));
+        let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
+        let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
         assert_eq!(
-            result.unwrap_err().unwrap(),
-            // We move the data pointer, syscall_parameter_address_restrictions doesn't allow it
-            // anymore so it errors out earlier. See test_cpi_invalid_account_info_pointers.
+            result.unwrap_err(),
             TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete),
         );
-
-        // We're going to try and make CPI write ref_to_len_in_vm into a 2nd
-        // account, so we add an extra one here.
-        let account2_keypair = Keypair::new();
-        let mut account_metas = account_metas.clone();
-        account_metas.push(AccountMeta::new(account2_keypair.pubkey(), false));
-
-        for target_account in [1, account_metas.len() as u8 - 1] {
-            // Similar to the test above where we try to make CPI write into account
-            // data. This variant is for when virtual_address_space_adjustments is enabled.
-            let account = rent_exempt_account(0, &invoke_program_id);
-            bank.store_account(&account_keypair.pubkey(), &account);
-            let account = rent_exempt_account(0, &invoke_program_id);
-            bank.store_account(&account2_keypair.pubkey(), &account);
-            let instruction_data = vec![
-                TEST_FORBID_LEN_UPDATE_AFTER_OWNERSHIP_CHANGE,
-                target_account,
-                42,
-                42,
-            ];
-            let instruction = Instruction::new_with_bytes(
-                invoke_program_id,
-                &instruction_data,
-                account_metas.clone(),
-            );
-            let message = Message::new(&[instruction], Some(&mint_pubkey));
-            let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
-            let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-            assert_eq!(
-                result.unwrap_err(),
-                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete),
-            );
-            // We haven't moved the data pointer, but ref_to_len_vm _is_ in
-            // the account data vm range and that's not allowed either.
-            assert!(
-                logs.iter().any(|log| log.contains("Invalid pointer")),
-                "{logs:?}"
-            );
-            assert!(account.data().is_empty());
-        }
-
-        // Test that the caller can write to an account which it received from the callee
-        let account = rent_exempt_account(0, &invoked_program_id);
-        bank.store_account(&account_keypair.pubkey(), &account);
-        let instruction_data = vec![TEST_ALLOW_WRITE_AFTER_OWNERSHIP_CHANGE_TO_CALLER, 1, 42, 42];
-        let instruction =
-            Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas);
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        result.unwrap();
+        // We haven't moved the data pointer, but ref_to_len_vm _is_ in
+        // the account data vm range and that's not allowed either.
+        assert!(
+            logs.iter().any(|log| log.contains("Invalid pointer")),
+            "{logs:?}"
+        );
+        assert!(account.data().is_empty());
     }
+
+    // Test that the caller can write to an account which it received from the callee
+    let account = rent_exempt_account(0, &invoked_program_id);
+    bank.store_account(&account_keypair.pubkey(), &account);
+    let instruction_data = vec![TEST_ALLOW_WRITE_AFTER_OWNERSHIP_CHANGE_TO_CALLER, 1, 42, 42];
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas);
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    result.unwrap();
 }
 
 #[test]
@@ -4116,27 +3961,16 @@ fn test_cpi_account_ownership_writability() {
 fn test_cpi_account_data_updates() {
     agave_logger::setup();
 
-    for (deprecated_callee, deprecated_caller, virtual_address_space_adjustments) in
-        [false, true].into_iter().flat_map(move |z| {
-            [false, true]
-                .into_iter()
-                .flat_map(move |y| [false, true].into_iter().map(move |x| (x, y, z)))
-        })
+    for (deprecated_callee, deprecated_caller) in [false, true]
+        .into_iter()
+        .flat_map(move |y| [false, true].into_iter().map(move |x| (x, y)))
     {
         let GenesisConfigInfo {
             genesis_config,
             mint_keypair,
             ..
         } = create_genesis_config_with_default_rent(100_123_456_789);
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-
-        bank.feature_set = Arc::new(feature_set);
-
+        let bank = Bank::new_for_tests(&genesis_config);
         let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
         let invoke_program_id = create_program(
             &bank,
@@ -4200,14 +4034,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4259,10 +4086,8 @@ fn test_cpi_account_data_updates() {
             &account_metas[2].pubkey,
         );
         bank.store_account(&account_keypair.pubkey(), &account);
-        let mut instruction_data = vec![
-            TEST_CPI_ACCOUNT_UPDATE_CALLEE_SHRINKS_SMALLER_THAN_ORIGINAL_LEN,
-            virtual_address_space_adjustments as u8,
-        ];
+        let mut instruction_data =
+            vec![TEST_CPI_ACCOUNT_UPDATE_CALLEE_SHRINKS_SMALLER_THAN_ORIGINAL_LEN];
         instruction_data.extend_from_slice(4usize.to_le_bytes().as_ref());
         let instruction = Instruction::new_with_bytes(
             account_metas[3].pubkey,
@@ -4301,10 +4126,7 @@ fn test_cpi_account_data_updates() {
         let account =
             AccountSharedData::new_with_data(lamports, b"foo".to_vec(), &account_metas[3].pubkey);
         bank.store_account(&account_keypair.pubkey(), &account);
-        let mut instruction_data = vec![
-            TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS,
-            virtual_address_space_adjustments as u8,
-        ];
+        let mut instruction_data = vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS];
         // realloc to "foobazbad" then shrink to "foobazb"
         instruction_data.extend_from_slice(7usize.to_le_bytes().as_ref());
         instruction_data.extend_from_slice(b"bazbad");
@@ -4317,14 +4139,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4338,10 +4153,7 @@ fn test_cpi_account_data_updates() {
         let account =
             AccountSharedData::new_with_data(lamports, b"foo".to_vec(), &account_metas[3].pubkey);
         bank.store_account(&account_keypair.pubkey(), &account);
-        let mut instruction_data = vec![
-            TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS,
-            virtual_address_space_adjustments as u8,
-        ];
+        let mut instruction_data = vec![TEST_CPI_ACCOUNT_UPDATE_CALLER_GROWS_CALLEE_SHRINKS];
         // realloc to "foobazbad" then shrink to "f"
         instruction_data.extend_from_slice(1usize.to_le_bytes().as_ref());
         instruction_data.extend_from_slice(b"bazbad");
@@ -4354,14 +4166,7 @@ fn test_cpi_account_data_updates() {
         if deprecated_caller {
             assert_eq!(
                 result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    if virtual_address_space_adjustments {
-                        InstructionError::ProgramFailedToComplete
-                    } else {
-                        InstructionError::InvalidRealloc
-                    },
-                )
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,)
             );
         } else {
             assert!(result.is_ok(), "{result:?}");
@@ -4456,70 +4261,53 @@ fn test_cpi_invalid_account_info_rc() {
     } = create_genesis_config_with_default_rent(100_123_456_789);
     let account_keypair = Keypair::new();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
 
-        let mint_pubkey = mint_keypair.pubkey();
-        let mut account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new(account_keypair.pubkey(), false),
-        ];
+    let mint_pubkey = mint_keypair.pubkey();
+    let mut account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new(account_keypair.pubkey(), false),
+    ];
 
-        let mut program_ids: Vec<Pubkey> = Vec::with_capacity(2);
+    let mut program_ids: Vec<Pubkey> = Vec::with_capacity(2);
 
-        #[cfg(feature = "sbf_rust")]
-        {
-            let invoke_program_id = create_program(
-                &bank,
-                &bpf_loader_upgradeable::id(),
-                "solana_sbf_rust_invoke",
+    #[cfg(feature = "sbf_rust")]
+    {
+        let invoke_program_id = create_program(
+            &bank,
+            &bpf_loader_upgradeable::id(),
+            "solana_sbf_rust_invoke",
+        );
+        account_metas.push(AccountMeta::new_readonly(invoke_program_id, false));
+        program_ids.push(invoke_program_id);
+    }
+
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
+
+    for invoke_program_id in &program_ids {
+        for ix in [TEST_CPI_INVALID_LAMPORTS_RC, TEST_CPI_INVALID_DATA_RC] {
+            let account = AccountSharedData::new_with_data(42, vec![0; 5], invoke_program_id);
+            bank.store_account(&account_keypair.pubkey(), &account);
+            let instruction = Instruction::new_with_bytes(
+                *invoke_program_id,
+                &[ix, 42, 42, 42],
+                account_metas.clone(),
             );
-            account_metas.push(AccountMeta::new_readonly(invoke_program_id, false));
-            program_ids.push(invoke_program_id);
-        }
 
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
-
-        for invoke_program_id in &program_ids {
-            for ix in [TEST_CPI_INVALID_LAMPORTS_RC, TEST_CPI_INVALID_DATA_RC] {
-                let account = AccountSharedData::new_with_data(42, vec![0; 5], invoke_program_id);
-                bank.store_account(&account_keypair.pubkey(), &account);
-                let instruction = Instruction::new_with_bytes(
-                    *invoke_program_id,
-                    &[ix, 42, 42, 42],
-                    account_metas.clone(),
-                );
-
-                let message = Message::new(&[instruction], Some(&mint_pubkey));
-                let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
-                let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-                if virtual_address_space_adjustments {
-                    assert_eq!(
-                        result.unwrap_err(),
-                        TransactionError::InstructionError(
-                            0,
-                            InstructionError::ExternalAccountDataModified,
-                        ),
-                    );
-                } else {
-                    assert!(result.is_err(), "{result:?}");
-                    assert!(
-                        logs.iter().any(|log| log.contains("Invalid pointer")),
-                        "{logs:?}"
-                    );
-                }
-            }
+            let message = Message::new(&[instruction], Some(&mint_pubkey));
+            let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
+            let (result, _, _, _) = process_transaction_and_record_inner(&bank, tx);
+            assert_eq!(
+                result.unwrap_err(),
+                TransactionError::InstructionError(
+                    0,
+                    InstructionError::ExternalAccountDataModified,
+                ),
+            );
         }
     }
 }
@@ -4592,20 +4380,19 @@ fn test_program_sbf_deplete_cost_meter_with_divide_by_zero() {
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
+    let mut accounts = upgradeable_program_accounts(&program_id, &program_elf);
+    accounts.extend(default_sysvar_accounts());
 
     let instruction = Instruction::new_with_bytes(program_id, &[], vec![]);
 
     let context = InstrContext {
         feature_set,
-        accounts: upgradeable_program_accounts(&program_id, &program_elf),
+        accounts,
         instruction,
         cu_avail: 10_000,
     };
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert_eq!(
         effects.result,
@@ -4627,61 +4414,48 @@ fn test_deny_access_beyond_current_length() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let invoke_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let invoke_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
+
+    let account = AccountSharedData::empty(42, &invoke_program_id);
+    let readonly_account_keypair = Keypair::new();
+    let writable_account_keypair = Keypair::new();
+    bank.store_account(&readonly_account_keypair.pubkey(), &account);
+    bank.store_account(&writable_account_keypair.pubkey(), &account);
+
+    let mint_pubkey = mint_keypair.pubkey();
+    let account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new_readonly(readonly_account_keypair.pubkey(), false),
+        AccountMeta::new(writable_account_keypair.pubkey(), false),
+        AccountMeta::new_readonly(invoke_program_id, false),
+    ];
+
+    for (instruction_account_index, expected_error) in [
+        (1, InstructionError::AccountDataTooSmall),
+        (2, InstructionError::InvalidRealloc),
+    ] {
+        let mut instruction_data = vec![TEST_READ_ACCOUNT, instruction_account_index];
+        instruction_data.extend_from_slice(3usize.to_le_bytes().as_ref());
+        let instruction = Instruction::new_with_bytes(
+            invoke_program_id,
+            &instruction_data,
+            account_metas.clone(),
         );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
-
-        let account = AccountSharedData::new(42, 0, &invoke_program_id);
-        let readonly_account_keypair = Keypair::new();
-        let writable_account_keypair = Keypair::new();
-        bank.store_account(&readonly_account_keypair.pubkey(), &account);
-        bank.store_account(&writable_account_keypair.pubkey(), &account);
-
-        let mint_pubkey = mint_keypair.pubkey();
-        let account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new_readonly(readonly_account_keypair.pubkey(), false),
-            AccountMeta::new(writable_account_keypair.pubkey(), false),
-            AccountMeta::new_readonly(invoke_program_id, false),
-        ];
-
-        for (instruction_account_index, expected_error) in [
-            (1, InstructionError::AccountDataTooSmall),
-            (2, InstructionError::InvalidRealloc),
-        ] {
-            let mut instruction_data = vec![TEST_READ_ACCOUNT, instruction_account_index];
-            instruction_data.extend_from_slice(3usize.to_le_bytes().as_ref());
-            let instruction = Instruction::new_with_bytes(
-                invoke_program_id,
-                &instruction_data,
-                account_metas.clone(),
-            );
-            let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-            if virtual_address_space_adjustments {
-                assert_eq!(
-                    result.unwrap_err().unwrap(),
-                    TransactionError::InstructionError(0, expected_error)
-                );
-            } else {
-                result.unwrap();
-            }
-        }
+        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+        assert_eq!(
+            result.unwrap_err().unwrap(),
+            TransactionError::InstructionError(0, expected_error)
+        );
     }
 }
 
@@ -4696,48 +4470,36 @@ fn test_deny_executable_write() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let invoke_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
-        );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let invoke_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
 
-        let account_keypair = Keypair::new();
-        let mint_pubkey = mint_keypair.pubkey();
-        let account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new(account_keypair.pubkey(), false),
-            AccountMeta::new_readonly(invoke_program_id, false),
-        ];
+    let account_keypair = Keypair::new();
+    let mint_pubkey = mint_keypair.pubkey();
+    let account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new(account_keypair.pubkey(), false),
+        AccountMeta::new_readonly(invoke_program_id, false),
+    ];
 
-        let mut instruction_data = vec![TEST_WRITE_ACCOUNT, 2];
-        instruction_data.extend_from_slice(3usize.to_le_bytes().as_ref());
-        instruction_data.push(42);
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert_eq!(
-            result.unwrap_err().unwrap(),
-            TransactionError::InstructionError(0, InstructionError::ReadonlyDataModified)
-        );
-    }
+    let mut instruction_data = vec![TEST_WRITE_ACCOUNT, 2];
+    instruction_data.extend_from_slice(3usize.to_le_bytes().as_ref());
+    instruction_data.push(42);
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert_eq!(
+        result.unwrap_err().unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ReadonlyDataModified)
+    );
 }
 
 #[test]
@@ -4752,257 +4514,233 @@ fn test_update_callee_account() {
         ..
     } = create_genesis_config_with_default_rent(100_123_456_789);
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let invoke_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
-        );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let invoke_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
 
-        let account_keypair = Keypair::new();
+    let account_keypair = Keypair::new();
 
-        let mint_pubkey = mint_keypair.pubkey();
+    let mint_pubkey = mint_keypair.pubkey();
 
-        let account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new(account_keypair.pubkey(), false),
-            AccountMeta::new_readonly(invoke_program_id, false),
-        ];
+    let account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new(account_keypair.pubkey(), false),
+        AccountMeta::new_readonly(invoke_program_id, false),
+    ];
 
-        // I. do CPI with account in read only (separate code path with virtual_address_space_adjustments)
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        // Stays rent-exempt at the largest size the account is resized to.
-        let lamports = rent_exempt_lamports(20480);
-        let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
+    // I. do CPI with account in read only
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    // Stays rent-exempt at the largest size the account is resized to.
+    let lamports = rent_exempt_lamports(20480);
+    let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
 
-        bank.store_account(&account_keypair.pubkey(), &account);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 0, 0];
-        instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        // instruction data for inner CPI (2x)
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 0, 0];
+    instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI (2x)
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert!(result.is_ok());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert!(result.is_ok());
 
-        let data = bank_client
-            .get_account_data(&account_keypair.pubkey())
-            .unwrap()
-            .unwrap();
+    let data = bank_client
+        .get_account_data(&account_keypair.pubkey())
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(data.len(), 20480);
+    assert_eq!(data.len(), 20480);
 
-        data.iter().enumerate().for_each(|(i, v)| {
-            let expected = match i {
-                ..=10240 => i as u8,
-                16384 => 0xe5,
-                _ => 0,
-            };
+    data.iter().enumerate().for_each(|(i, v)| {
+        let expected = match i {
+            ..=10240 => i as u8,
+            16384 => 0xe5,
+            _ => 0,
+        };
 
-            assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
-        });
+        assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
+    });
 
-        // II. do CPI with account with resize to smaller and write
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
-        bank.store_account(&account_keypair.pubkey(), &account);
+    // II. do CPI with account with resize to smaller and write
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
-        instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(19480usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8129usize.to_le_bytes().as_ref());
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
+    instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(19480usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8129usize.to_le_bytes().as_ref());
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert!(result.is_ok());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert!(result.is_ok());
 
-        let data = bank_client
-            .get_account_data(&account_keypair.pubkey())
-            .unwrap()
-            .unwrap();
+    let data = bank_client
+        .get_account_data(&account_keypair.pubkey())
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(data.len(), 19480);
+    assert_eq!(data.len(), 19480);
 
-        data.iter().enumerate().for_each(|(i, v)| {
-            let expected = match i {
-                8129 => (i as u8) ^ 0xe5,
-                ..=10240 => i as u8,
-                16384 => 0xe5,
-                _ => 0,
-            };
+    data.iter().enumerate().for_each(|(i, v)| {
+        let expected = match i {
+            8129 => (i as u8) ^ 0xe5,
+            ..=10240 => i as u8,
+            16384 => 0xe5,
+            _ => 0,
+        };
 
-            assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
-        });
+        assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
+    });
 
-        // III. do CPI with account with resize to larger and write
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
-        bank.store_account(&account_keypair.pubkey(), &account);
+    // III. do CPI with account with resize to larger and write
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16385usize.to_le_bytes().as_ref());
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16385usize.to_le_bytes().as_ref());
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert!(result.is_ok());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert!(result.is_ok());
 
-        let data = bank_client
-            .get_account_data(&account_keypair.pubkey())
-            .unwrap()
-            .unwrap();
+    let data = bank_client
+        .get_account_data(&account_keypair.pubkey())
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(data.len(), 20480);
+    assert_eq!(data.len(), 20480);
 
-        data.iter().enumerate().for_each(|(i, v)| {
-            let expected = match i {
-                ..=10240 => i as u8,
-                16384 | 16385 => 0xe5,
-                _ => 0,
-            };
+    data.iter().enumerate().for_each(|(i, v)| {
+        let expected = match i {
+            ..=10240 => i as u8,
+            16384 | 16385 => 0xe5,
+            _ => 0,
+        };
 
-            assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
-        });
+        assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
+    });
 
-        // IV. do CPI with account with resize to larger and write
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
-        bank.store_account(&account_keypair.pubkey(), &account);
+    // IV. do CPI with account with resize to larger and write
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
-        // instruction data for inner CPI (2x)
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 0];
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16384usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI (2x)
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(16385usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(20480usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(16385usize.to_le_bytes().as_ref());
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert!(result.is_ok());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert!(result.is_ok());
 
-        let data = bank_client
-            .get_account_data(&account_keypair.pubkey())
-            .unwrap()
-            .unwrap();
+    let data = bank_client
+        .get_account_data(&account_keypair.pubkey())
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(data.len(), 20480);
+    assert_eq!(data.len(), 20480);
 
-        data.iter().enumerate().for_each(|(i, v)| {
-            let expected = match i {
-                ..=10240 => i as u8,
-                16384 | 16385 => 0xe5,
-                _ => 0,
-            };
+    data.iter().enumerate().for_each(|(i, v)| {
+        let expected = match i {
+            ..=10240 => i as u8,
+            16384 | 16385 => 0xe5,
+            _ => 0,
+        };
 
-            assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
-        });
+        assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
+    });
 
-        // V. clone data, modify and CPI
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
+    // V. clone data, modify and CPI
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(lamports, data, &invoke_program_id);
 
-        bank.store_account(&account_keypair.pubkey(), &account);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
 
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8191usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 1, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8191usize.to_le_bytes().as_ref());
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert!(result.is_ok());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert!(result.is_ok());
 
-        let data = bank_client
-            .get_account_data(&account_keypair.pubkey())
-            .unwrap()
-            .unwrap();
+    let data = bank_client
+        .get_account_data(&account_keypair.pubkey())
+        .unwrap()
+        .unwrap();
 
-        assert_eq!(data.len(), 10240);
+    assert_eq!(data.len(), 10240);
 
-        data.iter().enumerate().for_each(|(i, v)| {
-            let expected = match i {
-                8190 | 8191 => (i as u8) ^ 0xe5,
-                ..=10240 => i as u8,
-                _ => 0,
-            };
+    data.iter().enumerate().for_each(|(i, v)| {
+        let expected = match i {
+            8190 | 8191 => (i as u8) ^ 0xe5,
+            ..=10240 => i as u8,
+            _ => 0,
+        };
 
-            assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
-        });
-    }
+        assert_eq!(*v, expected, "offset:{i} {v:#x} != {expected:#x}");
+    });
 }
 
 #[test]
@@ -5020,136 +4758,103 @@ fn test_clone_account_data() {
     let account_keypair = Keypair::new();
     let mint_pubkey = mint_keypair.pubkey();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let feature_set = Arc::make_mut(&mut bank.feature_set);
-        // by default test banks have all features enabled, so we only need to
-        // disable when needed
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
-        }
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let invoke_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let invoke_program_id2 = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_invoke",
+    );
+    let account_metas = vec![
+        AccountMeta::new(mint_pubkey, true),
+        AccountMeta::new(account_keypair.pubkey(), false),
+        AccountMeta::new_readonly(invoke_program_id2, false),
+        AccountMeta::new_readonly(invoke_program_id, false),
+    ];
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
 
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let invoke_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
-        );
-        let invoke_program_id2 = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_invoke",
-        );
-        let account_metas = vec![
-            AccountMeta::new(mint_pubkey, true),
-            AccountMeta::new(account_keypair.pubkey(), false),
-            AccountMeta::new_readonly(invoke_program_id2, false),
-            AccountMeta::new_readonly(invoke_program_id, false),
-        ];
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+    // I. clone data and CPI; modify data in callee
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
 
-        // I. clone data and CPI; modify data in callee
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        bank.store_account(&account_keypair.pubkey(), &account);
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI: modify account
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
 
-        // instruction data for inner CPI: modify account
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert_eq!(
+        result.unwrap_err().unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified,),
+    );
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        if virtual_address_space_adjustments {
-            assert_eq!(
-                result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    InstructionError::ExternalAccountDataModified,
-                ),
-            );
-        } else {
-            assert!(result.is_ok());
-        }
+    // II. clone data, modify and then CPI
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
 
-        // II. clone data, modify and then CPI
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        bank.store_account(&account_keypair.pubkey(), &account);
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
 
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert_eq!(
+        result.unwrap_err().unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified),
+    );
 
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        assert_eq!(
-            result.unwrap_err().unwrap(),
-            TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified),
-        );
+    // III. Clone data, call, modifiy in callee and then make the same change in the caller
+    let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
+    let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
 
-        // III. Clone data, call, modifiy in callee and then make the same change in the caller
-        let data: Vec<u8> = (0..10240).map(|n| n as u8).collect();
-        let account = AccountSharedData::new_with_data(42, data, &invoke_program_id2);
+    bank.store_account(&account_keypair.pubkey(), &account);
 
-        bank.store_account(&account_keypair.pubkey(), &account);
+    let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
 
-        let mut instruction_data = vec![TEST_CALLEE_ACCOUNT_UPDATES, 1, 1];
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
+    // instruction data for inner CPI
+    instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
+    instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
 
-        // instruction data for inner CPI
-        instruction_data.extend_from_slice(&[TEST_CALLEE_ACCOUNT_UPDATES, 0, 0]);
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(0usize.to_le_bytes().as_ref());
-        instruction_data.extend_from_slice(8190usize.to_le_bytes().as_ref());
-
-        let instruction = Instruction::new_with_bytes(
-            invoke_program_id,
-            &instruction_data,
-            account_metas.clone(),
-        );
-        let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
-        if virtual_address_space_adjustments {
-            assert_eq!(
-                result.unwrap_err().unwrap(),
-                TransactionError::InstructionError(
-                    0,
-                    InstructionError::ExternalAccountDataModified
-                ),
-            );
-        } else {
-            assert!(result.is_ok());
-        }
-    }
+    let instruction =
+        Instruction::new_with_bytes(invoke_program_id, &instruction_data, account_metas.clone());
+    let result = bank_client.send_and_confirm_instruction(&mint_keypair, instruction);
+    assert_eq!(
+        result.unwrap_err().unwrap(),
+        TransactionError::InstructionError(0, InstructionError::ExternalAccountDataModified),
+    );
 }
 
 #[test]
@@ -5365,106 +5070,91 @@ fn test_function_call_args() {
 fn test_mem_syscalls_overlap_account_begin_or_end() {
     agave_logger::setup();
 
-    for virtual_address_space_adjustments in [false, true] {
-        let GenesisConfigInfo {
-            genesis_config,
-            mint_keypair,
-            ..
-        } = create_genesis_config_with_default_rent(100_123_456_789);
+    let GenesisConfigInfo {
+        genesis_config,
+        mint_keypair,
+        ..
+    } = create_genesis_config_with_default_rent(100_123_456_789);
 
-        let mut bank = Bank::new_for_tests(&genesis_config);
-        let mut feature_set = FeatureSet::all_enabled();
-        if !virtual_address_space_adjustments {
-            feature_set.deactivate(&feature_set::virtual_address_space_adjustments::id());
-            feature_set.deactivate(&feature_set::account_data_direct_mapping::id());
+    let account_keypair = Keypair::new();
+    let bank = Bank::new_for_tests(&genesis_config);
+    let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
+    let upgradeable_program_id = create_program(
+        &bank,
+        &bpf_loader_upgradeable::id(),
+        "solana_sbf_rust_account_mem",
+    );
+    let deprecated_program_id = create_program(
+        &bank,
+        &bpf_loader_deprecated::id(),
+        "solana_sbf_rust_account_mem_deprecated",
+    );
+    let mut bank_client = BankClient::new_shared(bank.clone());
+    let bank = bank_client
+        .advance_slot(1, &bank_forks, SlotLeader::default())
+        .unwrap();
+
+    let mint_pubkey = mint_keypair.pubkey();
+
+    for deprecated in [false, true] {
+        let program_id = if deprecated {
+            deprecated_program_id
+        } else {
+            upgradeable_program_id
+        };
+
+        let account_metas = vec![
+            AccountMeta::new(mint_pubkey, true),
+            AccountMeta::new_readonly(program_id, false),
+            AccountMeta::new(account_keypair.pubkey(), false),
+        ];
+
+        let account = AccountSharedData::new_with_data(42, vec![0; 1024], &program_id);
+        bank.store_account(&account_keypair.pubkey(), &account);
+
+        for instr in 0..=15 {
+            println!("Testing deprecated:{deprecated} instruction:{instr}");
+            let instruction =
+                Instruction::new_with_bytes(program_id, &[instr], account_metas.clone());
+
+            let message = Message::new(&[instruction], Some(&mint_pubkey));
+            let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
+            let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
+            assert!(
+                logs.last().unwrap().contains(" failed: Access violation"),
+                "{logs:?}"
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                TransactionError::InstructionError(0, InstructionError::ProgramFailedToComplete,),
+            );
         }
 
-        let account_keypair = Keypair::new();
+        let account = AccountSharedData::empty(42, &program_id);
+        bank.store_account(&account_keypair.pubkey(), &account);
 
-        bank.feature_set = Arc::new(feature_set);
-        let (bank, bank_forks) = bank.wrap_with_bank_forks_for_tests();
-        let upgradeable_program_id = create_program(
-            &bank,
-            &bpf_loader_upgradeable::id(),
-            "solana_sbf_rust_account_mem",
-        );
-        let deprecated_program_id = create_program(
-            &bank,
-            &bpf_loader_deprecated::id(),
-            "solana_sbf_rust_account_mem_deprecated",
-        );
-        let mut bank_client = BankClient::new_shared(bank.clone());
-        let bank = bank_client
-            .advance_slot(1, &bank_forks, SlotLeader::default())
-            .unwrap();
+        for instr in 0..=15 {
+            println!("Testing deprecated:{deprecated} instruction:{instr} zero-length account");
+            let instruction =
+                Instruction::new_with_bytes(program_id, &[instr, 0], account_metas.clone());
 
-        let mint_pubkey = mint_keypair.pubkey();
+            let message = Message::new(&[instruction], Some(&mint_pubkey));
+            let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
+            let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
+            let last_line = logs.last().unwrap();
 
-        for deprecated in [false, true] {
-            let program_id = if deprecated {
-                deprecated_program_id
+            if !deprecated || instr < 8 {
+                assert!(
+                    last_line.contains(" failed: account data too small")
+                        || last_line.contains(" failed: Failed to reallocate account data")
+                        || last_line.contains(" failed: Access violation"),
+                    "{logs:?}",
+                );
             } else {
-                upgradeable_program_id
-            };
-
-            let account_metas = vec![
-                AccountMeta::new(mint_pubkey, true),
-                AccountMeta::new_readonly(program_id, false),
-                AccountMeta::new(account_keypair.pubkey(), false),
-            ];
-
-            let account = AccountSharedData::new_with_data(42, vec![0; 1024], &program_id);
-            bank.store_account(&account_keypair.pubkey(), &account);
-
-            for instr in 0..=15 {
-                println!(
-                    "Testing deprecated:{deprecated} virtual_address_space_adjustments: \
-                     {virtual_address_space_adjustments} instruction:{instr}"
-                );
-                let instruction =
-                    Instruction::new_with_bytes(program_id, &[instr], account_metas.clone());
-
-                let message = Message::new(&[instruction], Some(&mint_pubkey));
-                let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
-                let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-                let last_line = logs.last().unwrap();
-
-                if virtual_address_space_adjustments {
-                    assert!(last_line.contains(" failed: Access violation"), "{logs:?}");
-                } else {
-                    assert!(result.is_ok(), "{logs:?}");
-                }
-            }
-
-            let account = AccountSharedData::new(42, 0, &program_id);
-            bank.store_account(&account_keypair.pubkey(), &account);
-
-            for instr in 0..=15 {
-                println!(
-                    "Testing deprecated:{deprecated} virtual_address_space_adjustments: \
-                     {virtual_address_space_adjustments} instruction:{instr} zero-length account"
-                );
-                let instruction =
-                    Instruction::new_with_bytes(program_id, &[instr, 0], account_metas.clone());
-
-                let message = Message::new(&[instruction], Some(&mint_pubkey));
-                let tx = Transaction::new(&[&mint_keypair], message.clone(), bank.last_blockhash());
-                let (result, _, logs, _) = process_transaction_and_record_inner(&bank, tx);
-                let last_line = logs.last().unwrap();
-
-                if virtual_address_space_adjustments && (!deprecated || instr < 8) {
-                    assert!(
-                        last_line.contains(" failed: account data too small")
-                            || last_line.contains(" failed: Failed to reallocate account data")
-                            || last_line.contains(" failed: Access violation"),
-                        "{logs:?}",
-                    );
-                } else {
-                    // virtual_address_space_adjustments && deprecated && instr >= 8 succeeds with zero-length accounts
-                    // because there is no MemoryRegion for the account,
-                    // so there can be no error when leaving that non-existent region.
-                    assert!(result.is_ok(), "{logs:?}");
-                }
+                // deprecated && instr >= 8 succeeds with zero-length accounts
+                // because there is no MemoryRegion for the account,
+                // so there can be no error when leaving that non-existent region.
+                assert!(result.is_ok(), "{logs:?}");
             }
         }
     }
@@ -5484,10 +5174,6 @@ fn test_program_sbf_rust_direct_account_pointers(num_accounts: usize, input_data
 
     let feature_set = SVMFeatureSet::all_enabled();
 
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
-
     let mut accounts = Vec::new();
     let mut account_metas = Vec::new();
 
@@ -5500,6 +5186,7 @@ fn test_program_sbf_rust_direct_account_pointers(num_accounts: usize, input_data
     }
 
     accounts.extend(upgradeable_program_accounts(&program_id, &program_elf));
+    accounts.extend(default_sysvar_accounts());
 
     let input_data: Vec<u8> = (0..input_data_len).map(|i| (i % 256) as u8).collect();
 
@@ -5507,7 +5194,7 @@ fn test_program_sbf_rust_direct_account_pointers(num_accounts: usize, input_data
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert!(effects.result.is_none());
     // `num_accounts * 2` will be added as return data.
@@ -5530,10 +5217,6 @@ fn test_program_sbf_rust_input_metadata_r3_r5(num_accounts: usize, input_data_le
     let program_id = Pubkey::new_unique();
 
     let feature_set = SVMFeatureSet::all_enabled();
-
-    let mut program_cache =
-        default_program_cache_with_program(&program_id, &program_elf, &feature_set);
-    let sysvar_cache = default_sysvar_cache();
 
     let mut accounts = Vec::new();
     let mut account_metas = Vec::new();
@@ -5562,6 +5245,7 @@ fn test_program_sbf_rust_input_metadata_r3_r5(num_accounts: usize, input_data_le
     }
 
     accounts.extend(upgradeable_program_accounts(&program_id, &program_elf));
+    accounts.extend(default_sysvar_accounts());
 
     let input_data: Vec<u8> = (0..input_data_len).map(|i| (i % 256) as u8).collect();
 
@@ -5569,7 +5253,7 @@ fn test_program_sbf_rust_input_metadata_r3_r5(num_accounts: usize, input_data_le
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert!(effects.result.is_none());
     // `num_accounts * 2` will be added as return data.
@@ -5589,24 +5273,8 @@ fn test_program_sbf_invoke_signed_v2(is_signer: Option<bool>, request_signers: b
     let invoke_signed_v2_program = load_program_elf("solana_sbf_rust_invoke_signed_v2");
     let invoke_signed_v2_program_id = Pubkey::new_unique();
 
-    let mut program_cache = default_program_cache_with_program(
-        &invoke_signed_v2_program_id,
-        &invoke_signed_v2_program,
-        &feature_set,
-    );
-
     let noop_program = load_program_elf("solana_sbf_rust_noop");
     let noop_program_id = Pubkey::new_unique();
-
-    add_program_to_program_cache(
-        &mut program_cache,
-        &noop_program_id,
-        &bpf_loader_upgradeable::id(),
-        &noop_program,
-        &feature_set,
-    );
-
-    let sysvar_cache = default_sysvar_cache();
 
     let mut accounts = Vec::new();
     accounts.extend(upgradeable_program_accounts(
@@ -5617,6 +5285,7 @@ fn test_program_sbf_invoke_signed_v2(is_signer: Option<bool>, request_signers: b
         &noop_program_id,
         &noop_program,
     ));
+    accounts.extend(default_sysvar_accounts());
 
     let mut account_metas = Vec::new();
     account_metas.push(AccountMeta::new_readonly(noop_program_id, false));
@@ -5657,7 +5326,7 @@ fn test_program_sbf_invoke_signed_v2(is_signer: Option<bool>, request_signers: b
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     if request_signers && is_signer != Some(true) {
         assert_eq!(effects.result, Some(InstructionError::PrivilegeEscalation));
@@ -5696,24 +5365,8 @@ fn test_program_sbf_invoke_signed_v2_with_invalid_account_indices() {
     let invoke_signed_v2_program = load_program_elf("solana_sbf_rust_invoke_signed_v2");
     let invoke_signed_v2_program_id = Pubkey::new_unique();
 
-    let mut program_cache = default_program_cache_with_program(
-        &invoke_signed_v2_program_id,
-        &invoke_signed_v2_program,
-        &feature_set,
-    );
-
     let noop_program = load_program_elf("solana_sbf_rust_noop");
     let noop_program_id = Pubkey::new_unique();
-
-    add_program_to_program_cache(
-        &mut program_cache,
-        &noop_program_id,
-        &bpf_loader_upgradeable::id(),
-        &noop_program,
-        &feature_set,
-    );
-
-    let sysvar_cache = default_sysvar_cache();
 
     let mut accounts = Vec::new();
     accounts.extend(upgradeable_program_accounts(
@@ -5724,6 +5377,7 @@ fn test_program_sbf_invoke_signed_v2_with_invalid_account_indices() {
         &noop_program_id,
         &noop_program,
     ));
+    accounts.extend(default_sysvar_accounts());
 
     let mut account_metas = Vec::new();
     account_metas.push(AccountMeta::new_readonly(noop_program_id, false));
@@ -5755,7 +5409,7 @@ fn test_program_sbf_invoke_signed_v2_with_invalid_account_indices() {
 
     let context = InstrContext::new_with_default_budget(feature_set, accounts, instruction);
 
-    let effects = execute_instr(&context, &mut program_cache, &sysvar_cache);
+    let effects = execute_instr(&context);
 
     assert!(effects.result.is_some());
 

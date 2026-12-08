@@ -115,10 +115,9 @@ use {
             DEFAULT_TX_ACCOUNT_LOCKS, TransactionAccountLockLimits, validate_account_locks,
         },
         account_storage_entry::AccountStorageEntry,
-        accounts::{AccountAddressFilter, Accounts},
+        accounts::Accounts,
         accounts_db::{AccountsDb, AccountsDbConfig},
         accounts_hash::AccountsLtHash,
-        accounts_index::IndexKey,
         accounts_scan::ScanResult,
         accounts_update_notifier_interface::AccountsUpdateNotifier,
         ancestors::Ancestors,
@@ -154,11 +153,12 @@ use {
     solana_precompile_error::PrecompileError,
     solana_program_runtime::{
         invoke_context::BuiltinFunctionRegisterer,
-        loaded_programs::{
-            EpochBoundaryPreparation, MAX_LOADED_ENTRY_COUNT, ProgramRuntimeEnvironment,
-            ProgramRuntimeEnvironments,
+        program_cache::{
+            DELAY_VISIBILITY_SLOT_OFFSET, MAX_LOADED_ENTRY_COUNT,
+            ebpp::EpochBoundaryPreparation,
+            entry::ProgramCacheEntry,
+            env::{ProgramRuntimeEnvironment, ProgramRuntimeEnvironments},
         },
-        program_cache_entry::{DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry},
     },
     solana_pubkey::Pubkey,
     solana_rent::Rent,
@@ -176,7 +176,6 @@ use {
     solana_svm::{
         account_loader::LoadedTransaction,
         account_overrides::AccountOverrides,
-        rent_calculator::RENT_EXEMPT_RENT_EPOCH,
         transaction_balances::{BalanceCollector, SvmTokenInfo},
         transaction_commit_result::{CommittedTransaction, TransactionCommitResult},
         transaction_error_metrics::TransactionErrorMetrics,
@@ -210,10 +209,7 @@ use {
         transaction::TransactionReturnData, transaction_accounts::KeyedAccountSharedData,
     },
     solana_transaction_error::{AddressLoaderError, TransactionError, TransactionResult as Result},
-    solana_vote::{
-        vote_account::{VoteAccount, VoteAccounts, VoteAccountsHashMap},
-        vote_parser,
-    },
+    solana_vote::vote_account::{VoteAccount, VoteAccounts, VoteAccountsHashMap},
     solana_vote_interface::state::VoteStateV4,
     std::{
         collections::{HashMap, HashSet},
@@ -436,7 +432,6 @@ pub type PreCommitResult<'a> = Result<Option<RwLockReadGuard<'a, Hash>>>;
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
 pub enum TransactionLogCollectorFilter {
     All,
-    AllWithVotes,
     #[default]
     None,
     OnlyMentionedAddresses,
@@ -452,7 +447,6 @@ pub struct TransactionLogCollectorConfig {
 pub struct TransactionLogInfo {
     pub signature: Signature,
     pub result: Result<()>,
-    pub is_vote: bool,
     pub log_messages: TransactionLogMessages,
 }
 
@@ -632,7 +626,6 @@ pub struct BankFieldsToSerialize {
     pub fee_rate_governor: FeeRateGovernor,
     pub epoch_schedule: EpochSchedule,
     pub inflation: Inflation,
-    pub stakes: Stakes<StakeAccount<Delegation>>,
     pub is_delta: bool,
     pub accounts_data_len: u64,
     pub versioned_epoch_stakes: HashMap<u64, VersionedEpochStakes>,
@@ -701,7 +694,6 @@ impl PartialEq for Bank {
             reserved_account_keys: _,
             drop_callback: _,
             freeze_started: _,
-            vote_only_bank: _,
             should_replay_from_blockstore: _,
             cost_tracker: _,
             accounts_data_size_initial: _,
@@ -788,7 +780,6 @@ impl BankFieldsToSerialize {
             fee_rate_governor: FeeRateGovernor::default(),
             epoch_schedule: EpochSchedule::default(),
             inflation: Inflation::default(),
-            stakes: Stakes::<StakeAccount<Delegation>>::default(),
             is_delta: bool::default(),
             accounts_data_len: u64::default(),
             versioned_epoch_stakes: HashMap::default(),
@@ -968,8 +959,6 @@ pub struct Bank {
 
     pub freeze_started: AtomicBool,
 
-    vote_only_bank: bool,
-
     /// Whether ReplayStage should execute this bank from blockstore.
     /// This defaults to true. Banks created for local block production opt out because BankingStage
     /// executes them instead.
@@ -1083,11 +1072,6 @@ impl TxExecutionGuard<'_> {
         self.bank
             .commit_transactions(sanitized_txs, processing_results, processed_counts, timings)
     }
-}
-
-#[derive(Debug, Default)]
-pub struct NewBankOptions {
-    pub vote_only_bank: bool,
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -1274,7 +1258,6 @@ impl Bank {
             reserved_account_keys: Arc::<ReservedAccountKeys>::default(),
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::default(),
-            vote_only_bank: false,
             should_replay_from_blockstore: true,
             cost_tracker: RwLock::<CostTracker>::default(),
             accounts_data_size_initial: 0,
@@ -1330,6 +1313,10 @@ impl Bank {
             AccountsDb::new_with_config(paths, accounts_db_config, accounts_update_notifier, exit);
         let accounts = Accounts::new(Arc::new(accounts_db));
         let mut bank = Self::default_with_bank_rc(BankRc::new(accounts));
+        bank.rc
+            .accounts
+            .accounts_db
+            .notify_bank_creation(bank.slot(), None, bank.bank_id());
         bank.ancestors = Ancestors::from(vec![(bank.slot(), bank.bank_id())]);
         bank.compute_budget = runtime_config.compute_budget;
         bank.store_transaction_signatures_in_status_cache =
@@ -1380,22 +1367,7 @@ impl Bank {
 
     /// Create a new bank that points to an immutable checkpoint of another bank.
     pub fn new_from_parent(parent: Arc<Bank>, leader: SlotLeader, slot: Slot) -> Self {
-        Self::_new_from_parent(
-            parent,
-            leader,
-            slot,
-            null_tracer(),
-            NewBankOptions::default(),
-        )
-    }
-
-    pub fn new_from_parent_with_options(
-        parent: Arc<Bank>,
-        leader: SlotLeader,
-        slot: Slot,
-        new_bank_options: NewBankOptions,
-    ) -> Self {
-        Self::_new_from_parent(parent, leader, slot, null_tracer(), new_bank_options)
+        Self::_new_from_parent(parent, leader, slot, null_tracer())
     }
 
     pub fn new_from_parent_with_tracer(
@@ -1404,13 +1376,7 @@ impl Bank {
         slot: Slot,
         reward_calc_tracer: impl RewardCalcTracer,
     ) -> Self {
-        Self::_new_from_parent(
-            parent,
-            leader,
-            slot,
-            Some(reward_calc_tracer),
-            NewBankOptions::default(),
-        )
+        Self::_new_from_parent(parent, leader, slot, Some(reward_calc_tracer))
     }
 
     fn get_rent_collector_from(rent_collector: &RentCollector, epoch: Epoch) -> RentCollector {
@@ -1422,10 +1388,8 @@ impl Bank {
         leader: SlotLeader,
         slot: Slot,
         reward_calc_tracer: Option<impl RewardCalcTracer>,
-        new_bank_options: NewBankOptions,
     ) -> Self {
         let mut time = Measure::start("bank::new_from_parent");
-        let NewBankOptions { vote_only_bank } = new_bank_options;
 
         parent.freeze();
         assert_ne!(slot, parent.slot());
@@ -1449,6 +1413,9 @@ impl Bank {
         );
 
         let bank_id = rc.bank_id_generator.next();
+        rc.accounts
+            .accounts_db
+            .notify_bank_creation(slot, Some(parent.slot()), bank_id);
         let (blockhash_queue, blockhash_queue_time_us) =
             measure_us!(RwLock::new(parent.blockhash_queue.read().unwrap().clone()));
 
@@ -1502,7 +1469,6 @@ impl Bank {
                 .expect("block height addition overflowed"),
             fee_rate_governor,
             capitalization: AtomicU64::new(parent.capitalization()),
-            vote_only_bank,
             should_replay_from_blockstore: true,
             inflation: parent.inflation.clone(),
             transaction_count: AtomicU64::new(parent.transaction_count()),
@@ -2008,10 +1974,6 @@ impl Bank {
         *self.drop_callback.write().unwrap() = OptionalDropCallback(callback);
     }
 
-    pub fn vote_only_bank(&self) -> bool {
-        self.vote_only_bank
-    }
-
     pub fn should_replay_from_blockstore(&self) -> bool {
         self.should_replay_from_blockstore
     }
@@ -2159,6 +2121,11 @@ impl Bank {
         let slot = fields.slot;
         let epoch = fields.epoch_schedule.get_epoch(slot);
         let bank_id = bank_rc.bank_id_generator.next();
+        bank_rc.accounts.accounts_db.notify_bank_creation(
+            slot,
+            (slot != 0).then_some(fields.parent_slot),
+            bank_id,
+        );
         let ancestors = Ancestors::from(vec![(slot, bank_id)]);
         // Initialize the rewards thread pool while creating the first bank so
         // the first epoch boundary crossing does not pay the cost.
@@ -2297,7 +2264,6 @@ impl Bank {
             reserved_account_keys: Arc::<ReservedAccountKeys>::default(),
             drop_callback: RwLock::new(OptionalDropCallback(None)),
             freeze_started: AtomicBool::new(fields.hash != Hash::default()),
-            vote_only_bank: false,
             should_replay_from_blockstore: true,
             cost_tracker: RwLock::new(CostTracker::default()),
             accounts_data_size_initial,
@@ -2404,7 +2370,6 @@ impl Bank {
             fee_rate_governor: self.fee_rate_governor.clone(),
             epoch_schedule: self.epoch_schedule.clone(),
             inflation: *self.inflation.read().unwrap(),
-            stakes: self.stakes_cache.stakes().clone(),
             is_delta: self.is_delta.load(Relaxed),
             accounts_data_len: self.load_accounts_data_size(),
             versioned_epoch_stakes: self.epoch_stakes.clone(),
@@ -3379,7 +3344,7 @@ impl Bank {
         let mut squash_accounts_time = Measure::start("squash_accounts_time");
         for (bank_id, _) in roots.iter().rev() {
             // root forks cannot be purged
-            let add_root_timing = self.rc.accounts.add_root(*bank_id);
+            let add_root_timing = self.rc.accounts.accounts_db.add_root(*bank_id);
             total_cache_us += add_root_timing.cache_us;
         }
         squash_accounts_time.stop();
@@ -3532,9 +3497,8 @@ impl Bank {
         let account = AccountSharedData::from(Account {
             lamports,
             owner,
-            data: vec![],
             executable: true,
-            rent_epoch: RENT_EXEMPT_RENT_EPOCH,
+            ..Account::default()
         });
         self.store_account_and_update_capitalization(program_id, &account);
     }
@@ -3872,6 +3836,11 @@ impl Bank {
         self.register_tick_for_test(&Hash::default())
     }
 
+    /// Returns whether the bank's block is complete, i.e. its final tick (the "alpentick") has been
+    /// registered.
+    ///
+    /// This implies that all of the bank's transactions have finished executing, since the final
+    /// tick is only registered after they have.
     pub fn is_complete(&self) -> bool {
         self.tick_height() == self.max_tick_height()
     }
@@ -3885,20 +3854,20 @@ impl Bank {
         let limit = self
             .transaction_account_lock_limit
             .unwrap_or(DEFAULT_TX_ACCOUNT_LOCKS);
+        let features = self.feature_set.snapshot();
         TransactionAccountLockLimits {
             legacy: limit,
             v0: limit,
-            v1: self.transaction_account_lock_limit.unwrap_or_else(|| {
-                if self
-                    .feature_set
-                    .snapshot()
-                    .increase_tx_v1_account_lock_limit
-                {
-                    96
-                } else {
-                    DEFAULT_TX_ACCOUNT_LOCKS
-                }
-            }),
+            v1: self.transaction_account_lock_limit.unwrap_or(
+                match (
+                    features.increase_tx_v1_account_lock_limit_96,
+                    features.increase_tx_v1_account_lock_limit_128,
+                ) {
+                    (true, true) => 128,
+                    (true, false) => 96,
+                    (false, _) => DEFAULT_TX_ACCOUNT_LOCKS,
+                },
+            ),
         }
     }
 
@@ -3911,17 +3880,12 @@ impl Bank {
         let sanitized_txs = txs
             .into_iter()
             .map(|tx| {
-                let mut tx = RuntimeTransaction::try_create(
+                RuntimeTransaction::try_create(
                     tx,
                     MessageHash::Compute,
-                    None,
                     self,
                     self.get_reserved_account_keys(),
-                )?;
-                if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-                    tx.load_implicit_read_locks();
-                }
-                Ok(tx)
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(TransactionBatch::new(
@@ -4021,10 +3985,6 @@ impl Bank {
         sanitized_epoch: Epoch,
         alt_invalidation_slot: Slot,
     ) -> Result<()> {
-        if self.vote_only_bank() && !vote_parser::is_valid_vote_only_transaction(transaction) {
-            return Err(TransactionError::SanitizeFailure);
-        }
-
         // If the transaction was sanitized before this bank's epoch,
         // additional checks are necessary.
         if self.epoch() != sanitized_epoch {
@@ -4331,7 +4291,6 @@ impl Bank {
         let processing_environment = TransactionProcessingEnvironment {
             blockhash,
             blockhash_lamports_per_signature,
-            alpenglow_migration_succeeded: self.is_alpenglow(),
             epoch_total_stake: self.get_current_epoch_total_stake(),
             feature_set: self.feature_set.runtime_features(),
             program_runtime_environments: ProgramRuntimeEnvironments::new(
@@ -4386,10 +4345,7 @@ impl Bank {
                 processed_counts.signature_count +=
                     tx.signature_details().num_transaction_signatures();
                 processed_counts.processed_transactions_count += 1;
-
-                if !tx.is_simple_vote_transaction() {
-                    processed_counts.processed_non_vote_transactions_count += 1;
-                }
+                processed_counts.processed_non_vote_transactions_count += 1;
             }
 
             match processing_result.flattened_result() {
@@ -4478,12 +4434,8 @@ impl Bank {
             }
         }
 
-        let is_vote = transaction.is_simple_vote_transaction();
         let store = match transaction_log_collector_config.filter {
-            TransactionLogCollectorFilter::All => {
-                !is_vote || !filtered_mentioned_addresses.is_empty()
-            }
-            TransactionLogCollectorFilter::AllWithVotes => true,
+            TransactionLogCollectorFilter::All => true,
             TransactionLogCollectorFilter::None => false,
             TransactionLogCollectorFilter::OnlyMentionedAddresses => {
                 !filtered_mentioned_addresses.is_empty()
@@ -4495,7 +4447,6 @@ impl Bank {
                 TransactionLogInfo {
                     signature: *transaction.signature(),
                     result: execution_details.status.clone(),
-                    is_vote,
                     log_messages: log_messages.clone(),
                 },
                 filtered_mentioned_addresses,
@@ -5138,8 +5089,7 @@ impl Bank {
     /// Recomputes cost tracker limits from active feature state.
     fn apply_cost_tracker_limits_for_active_features(&mut self) {
         let params = self.current_slot_params();
-        let cost_limits =
-            params.cost_limits(self.feature_set.snapshot().raise_block_limits_to_100m);
+        let cost_limits = params.cost_limits(&self.feature_set);
 
         let mut cost_tracker = self.write_cost_tracker().unwrap();
         cost_tracker.set_limits(cost_limits);
@@ -5364,38 +5314,6 @@ impl Bank {
             .load_by_program(&self.ancestors, self.bank_id, program_id)
     }
 
-    pub fn get_filtered_program_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        program_id: &Pubkey,
-        filter: F,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_program_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            program_id,
-            filter,
-        )
-    }
-
-    pub fn get_filtered_indexed_accounts<F: Fn(&AccountSharedData) -> bool>(
-        &self,
-        index_key: &IndexKey,
-        filter: F,
-        byte_limit_for_scan: Option<usize>,
-    ) -> ScanResult<Vec<KeyedAccountSharedData>> {
-        self.rc.accounts.load_by_index_key_with_filter(
-            &self.ancestors,
-            self.bank_id,
-            index_key,
-            filter,
-            byte_limit_for_scan,
-        )
-    }
-
-    pub fn account_indexes_include_key(&self, key: &Pubkey) -> bool {
-        self.rc.accounts.account_indexes_include_key(key)
-    }
-
     // Scans all the accounts this bank can load, applying `scan_func`
     pub fn scan_all_accounts<F>(&self, scan_func: F) -> ScanResult<()>
     where
@@ -5443,21 +5361,6 @@ impl Bank {
             return Some((account, slot));
         }
         None
-    }
-
-    pub fn get_largest_accounts(
-        &self,
-        num: usize,
-        filter_by_address: &HashSet<Pubkey>,
-        filter: AccountAddressFilter,
-    ) -> ScanResult<Vec<(Pubkey, u64)>> {
-        self.rc.accounts.load_largest_accounts(
-            &self.ancestors,
-            self.bank_id,
-            num,
-            filter_by_address,
-            filter,
-        )
     }
 
     /// Return the accumulated executed transaction count
@@ -5738,7 +5641,7 @@ impl Bank {
 
         // WARNING: Any pending features added here most likely must also be checked in
         //          `Bank::resanitize_transaction_minimally`.
-        let mut sanitized_tx = {
+        {
             let size = tx.data().len();
             if size > max_transaction_size {
                 return Err(TransactionError::SanitizeFailure);
@@ -5757,7 +5660,6 @@ impl Bank {
             let sanitized_tx = RuntimeTransaction::<SanitizedTransactionView<_>>::try_new(
                 sanitized_tx,
                 MessageHash::Compute,
-                None,
             )?;
 
             let (loaded_addresses, _) = self.load_addresses_for_view(&sanitized_tx)?;
@@ -5767,12 +5669,7 @@ impl Bank {
                 loaded_addresses,
                 self.get_reserved_account_keys(),
             )
-        }?;
-
-        if !self.feature_set.snapshot().loaderv3_programdata_size_floor {
-            sanitized_tx.load_implicit_read_locks();
         }
-        Ok(sanitized_tx)
     }
 
     /// Load addresses from ALTs (if necessary) and return the
@@ -6757,7 +6654,7 @@ impl Bank {
             data: name.as_bytes().to_vec(),
             owner: solana_sdk_ids::native_loader::id(),
             executable: true,
-            rent_epoch: RENT_EXEMPT_RENT_EPOCH,
+            ..Account::default()
         });
         self.store_account_and_update_capitalization(program_id, &account);
     }
