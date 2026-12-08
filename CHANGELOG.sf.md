@@ -4,6 +4,44 @@ This file tracks StreamingFast-specific changes to this fork of
 [anza-xyz/agave](https://github.com/anza-xyz/agave). Upstream changes are documented in
 [CHANGELOG.md](CHANGELOG.md).
 
+## v4.5.0-fh3.0
+
+> [!NOTE]
+> Includes **v4.5.0-rc.0** and **v4.5.0-rc.1**.
+
+### Changed
+
+- Merged upstream `v4.5.0`, which brings in 8 upstream commits on top of `v4.5.0-rc.1`. The
+  merge was clean: no conflicts. The tree differs from upstream by the same files as
+  `v4.5.0-rc.1-fh3.0`.
+
+- The Geyser plugin interface is unchanged: Agave still pins
+  `agave-geyser-plugin-interface = "=6.0.0"`, and `geyser-plugin-manager`,
+  `geyser-plugin-host`, `transaction-status`, `rpc-client` and `rpc-client-api` are identical
+  to `v4.5.0-rc.1`. Consumers only need to re-pin versions.
+
+- Rust toolchain stays at `1.99.1`.
+
+### Changes to block content
+
+- None. No change in this release reaches the runtime, the Geyser notifiers or
+  `transaction-status`.
+
+### Feature activations
+
+- 30 features not yet activated on any cluster get new IDs, now held by a multisig (#17335):
+  among them `block_revenue_sharing`, `relax_fee_payer_constraint`,
+  `alpenglow_fast_leader_handover`, `double_disinflation_rate`, `replace_ata_with_p_ata` and
+  the `set_lamports_per_byte_to_*` features. Activation requests made under the old IDs are
+  ignored. No feature is added or removed.
+
+### Upstream changes worth knowing about
+
+- Turbine drops shreds more than 30,000 slots (about 100 minutes) ahead of the local root,
+  instead of half an epoch, and BLS certificates use the same bound (#17321). A node further
+  behind than that cannot catch up through repair and has to start again from a recent
+  snapshot.
+
 ## v4.5.0-rc.1-fh3.0
 
 > [!NOTE]
