@@ -45,7 +45,17 @@ This file tracks StreamingFast-specific changes to this fork of
 - Added `raise_block_limit_200ms_60m`, `_70m`, `_80m`, `_90m` and `_100m` (SIMD-0698, block
   compute limit) and `increase_tx_v1_account_lock_limit_128`. `increase_tx_v1_account_lock_limit`
   is renamed `increase_tx_v1_account_lock_limit_96` with the same ID. None of them is activated
-  on any cluster, and none changes the block's shape.
+  on any cluster (checked 2026-12-15), and none changes the block's shape. The two account lock
+  limit features are already requested on mainnet-beta, so they activate at its next epoch
+  boundary.
+
+- `v5.0.0-alpha.2` does not have the new feature IDs of `v4.5.0` (#17335): it still checks the
+  30 previous IDs. Among them, `alpenglow_fast_leader_handover`, `relax_fee_payer_constraint`,
+  `set_lamports_per_byte_to_1322` and `_696`, `enable_big_mod_exp_syscall`,
+  `remaining_compute_units_syscall_enabled`, `raise_cpi_nesting_limit_to_8` and
+  `unbound_loader_v3_instruction_data` are requested on mainnet-beta under the previous ID, so a
+  `v5.0.0-alpha.2` node activates them at the next epoch boundary while a `v4.5.0` node ignores
+  the request.
 
 - Agave no longer checks `raise_block_limits_to_100m`, `custom_commission_collector`,
   `relax_post_exec_min_balance_check`, `loaderv3_programdata_size_floor` and
