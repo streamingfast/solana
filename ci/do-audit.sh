@@ -62,35 +62,15 @@ default_cargo_audit_extra_args=(
   # The fix needs those SDK crates to move to elliptic-curve 0.14.
   --ignore RUSTSEC-2026-0387
 
-  # Crate:     quinn-udp
-  # Version:   0.5.14 (dev-bins), 0.5.4 (programs/sbf)
-  # Title:     Receive loop can spin after a truncated datagram
-  # ID:        RUSTSEC-2026-0538
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0538
-  # Solution:  Upgrade to >=0.5.16
-  # Agave Ok:  only the single-recvmsg fallback (macOS, OpenBSD, Solaris) is affected; Linux
-  # uses recvmmsg. On macOS, agave-ledger-tool (dev-bins) links it via solana-core but
-  # never opens a QUIC socket.
-  --ignore RUSTSEC-2026-0538
-
-  # Crate:     libz-sys
-  # Version:   1.1.31
-  # Title:     libs-sys: heap buffer overflow
-  # Date:      2026-11-11
-  # ID:        RUSTSEC-2026-0544
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0544
-  # Solution:  Upgrade to >=1.1.33
-  # Agave Ok:  optional rocksdb zlib dep, not built; the bug is in the gzFile API rocksdb never calls.
-  --ignore RUSTSEC-2026-0544
-
   # Crate:     url
-  # Version:   2.5.8 (1.7.2 via jsonrpc-client-transports)
+  # Version:   1.7.2
   # Title:     Stack overflow in `Url::origin()` on nested `blob:` URLs
   # Date:      2026-11-22
   # ID:        RUSTSEC-2026-0592
   # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0592
   # Solution:  Upgrade to >=2.5.9
-  # Agave Ok:  Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
+  # Agave Ok:  2.5.x is bumped. 1.7.2 only comes in via jsonrpc-client-transports and has no
+  # fixed release. Agave never calls `Url::origin` or `url::quirks::origin` (clippy disallows them).
   --ignore RUSTSEC-2026-0592
 
   # Crate:     curve25519-dalek
@@ -104,36 +84,6 @@ default_cargo_audit_extra_args=(
   # nightly toolchain and Agave pins stable. 3.2.0 only builds it with the `simd_backend`
   # feature, which nothing enables.
   --ignore RUSTSEC-2026-0620
-
-  # Crate:     serde_json
-  # Version:   1.0.154
-  # Title:     Deserializing RawValue from Map skips JSON validation
-  # Date:      2026-12-06
-  # ID:        RUSTSEC-2026-0649
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0649
-  # Solution:  Upgrade to >=1.0.157
-  # Agave Ok:  RawValue only exists with serde_json's raw_value feature, which nothing enables.
-  --ignore RUSTSEC-2026-0649
-
-  # Crate:     serde_json
-  # Version:   1.0.154
-  # Title:     Parsing Value from untrusted input can overflow stack
-  # Date:      2026-12-06
-  # ID:        RUSTSEC-2026-0650
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0650
-  # Solution:  Upgrade to >=1.0.157
-  # Agave Ok:  the depth-limit bypass needs serde_json's raw_value feature, which nothing enables.
-  --ignore RUSTSEC-2026-0650
-
-  # Crate:     serde_json
-  # Version:   1.0.154
-  # Title:     Deserialization of `bool` in a map key can produce non-UTF-8 error message
-  # Date:      2026-12-06
-  # ID:        RUSTSEC-2026-0659
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0659
-  # Solution:  Upgrade to >=1.0.156
-  # Agave Ok:  nothing deserializes JSON into a map with a bool key type.
-  --ignore RUSTSEC-2026-0659
 )
 
 xtask_cargo_audit_extra_args=(
@@ -146,32 +96,6 @@ xtask_cargo_audit_extra_args=(
   # Severity:  5.9 (medium)
   # Solution:  No fixed upgrade is available!
   --ignore RUSTSEC-2023-0071
-
-  # Crate:     quinn-udp
-  # Version:   0.5.14
-  # Title:     Receive loop can spin after a truncated datagram
-  # ID:        RUSTSEC-2026-0538
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0538
-  # Solution:  Upgrade to >=0.5.16
-  # Agave Ok:  only in xtask's lockfile as an optional dep of Reqwest's HTTP/3 feature, which
-  # xtask does not enable, so upstream Quinn and quinn-udp are never built.
-  --ignore RUSTSEC-2026-0538
-
-  # Crate:     url
-  # Version:   2.5.8
-  # Title:     Stack overflow in `Url::origin()` on nested `blob:` URLs
-  # Date:      2026-11-22
-  # ID:        RUSTSEC-2026-0592
-  # URL:       https://rustsec.org/advisories/RUSTSEC-2026-0592
-  # Solution:  Upgrade to >=2.5.9
-  # Agave Ok:  only octocrab and reqwest use url in xtask, and neither calls `Url::origin`
-  # or `url::quirks::origin`. xtask doesn't call them either.
-  --ignore RUSTSEC-2026-0592
-
-  # The serde_json advisories documented above also affect xtask.
-  --ignore RUSTSEC-2026-0649
-  --ignore RUSTSEC-2026-0650
-  --ignore RUSTSEC-2026-0659
 )
 
 lock_files="$(git ls-files ':**Cargo.lock')"

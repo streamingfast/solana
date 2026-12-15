@@ -26,10 +26,6 @@ use {
     std::{collections::HashSet, net::SocketAddr, path::PathBuf},
 };
 
-const EXCLUDE_KEY: &str = "account-index-exclude-key";
-const INCLUDE_KEY: &str = "account-index-include-key";
-
-pub mod account_secondary_indexes;
 pub(super) mod accounts_db_config;
 pub mod blockstore_options;
 pub mod json_rpc_config;
@@ -260,13 +256,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .long_help(use_snapshot_archives_at_startup::cli::LONG_HELP),
     )
     .arg(
-        Arg::with_name("tower")
-            .long("tower")
-            .value_name("DIR")
-            .takes_value(true)
-            .help("Use DIR as file tower storage location [default: --ledger value]"),
-    )
-    .arg(
         Arg::with_name("gossip_port")
             .long("gossip-port")
             .value_name("PORT")
@@ -388,12 +377,6 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Milliseconds between printing contact debug from gossip."),
     )
     .arg(
-        Arg::with_name("no_poh_speed_test")
-            .long("no-poh-speed-test")
-            .hidden(hidden_unless_forced())
-            .help("Skip the check for PoH speed."),
-    )
-    .arg(
         Arg::with_name("no_os_network_limits_test")
             .hidden(hidden_unless_forced())
             .long("no-os-network-limits-test")
@@ -490,17 +473,7 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .validator(is_slot)
             .help(
                 "Do not vote until reaching this slot. This can be used to avoid submitting \
-                 slashable votes after restoring a stale/missing Tower / VoteHistory",
-            ),
-    )
-    .arg(
-        Arg::with_name("no_wait_for_vote_to_start_leader")
-            .hidden(hidden_unless_forced())
-            .long("no-wait-for-vote-to-start-leader")
-            .help(
-                "If the validator starts up with no ledger, it will wait to start block \
-                 production until it sees a vote land in a rooted slot. This prevents double \
-                 signing. Turn off to risk double signing a block.",
+                 slashable votes after restoring stale or missing vote history",
             ),
     )
     .arg(
@@ -619,8 +592,8 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
                 "Provide path to a yaml file with custom overrides for stakes of specific \
                  identities. Overriding the amount of stake this validator considers as valid for \
                  other peers in network. The stake amount is used for calculating the number of \
-                 QUIC streams permitted from the peer and vote packet sender stage. Format of the \
-                 file: `staked_map_id: {<pubkey>: <SOL stake amount>}",
+                 QUIC streams permitted from the peer and for block-production forwarding. Format \
+                 of the file: `staked_map_id: {<pubkey>: <SOL stake amount>}",
             ),
     )
     .arg(
@@ -630,11 +603,7 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .takes_value(true)
             .validator(solana_net_utils::is_host)
             .default_value(&default_args.bind_address)
-            .multiple(true)
-            .help(
-                "Repeatable. IP addresses to bind the validator ports on. First is primary (used \
-                 on startup), the rest may be switched to during operation.",
-            ),
+            .help("IP address to bind the validator ports to"),
     )
     .arg(
         Arg::with_name("rpc_bind_address")
@@ -664,57 +633,10 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Еnable Geyser interface even if no Geyser configs are specified."),
     )
     .arg(
-        Arg::with_name("poh_pinned_cpu_core")
-            .long("poh-pinned-cpu-core")
-            .takes_value(true)
-            .value_name("CPU_ID")
-            .validator(is_parsable::<usize>)
-            .help("Specify which CPU core PoH is pinned to. Defaults to CPU 0 on Linux"),
-    )
-    .arg(
-        Arg::with_name("poh_hashes_per_batch")
-            .hidden(hidden_unless_forced())
-            .long("poh-hashes-per-batch")
-            .takes_value(true)
-            .value_name("NUM")
-            .help("Specify hashes per batch in PoH service"),
-    )
-    .arg(
         Arg::with_name("process_ledger_before_services")
             .long("process-ledger-before-services")
             .hidden(hidden_unless_forced())
             .help("Process the local ledger fully before starting networking services"),
-    )
-    .arg(
-        Arg::with_name("account_indexes")
-            .long("account-index")
-            .takes_value(true)
-            .multiple(true)
-            .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
-            .value_name("INDEX")
-            .help("Enable an accounts index, indexed by the selected account field"),
-    )
-    .arg(
-        Arg::with_name("account_index_exclude_key")
-            .long(EXCLUDE_KEY)
-            .takes_value(true)
-            .validator(is_pubkey)
-            .multiple(true)
-            .value_name("KEY")
-            .help("When account indexes are enabled, exclude this key from the index."),
-    )
-    .arg(
-        Arg::with_name("account_index_include_key")
-            .long(INCLUDE_KEY)
-            .takes_value(true)
-            .validator(is_pubkey)
-            .conflicts_with("account_index_exclude_key")
-            .multiple(true)
-            .value_name("KEY")
-            .help(
-                "When account indexes are enabled, only include specific keys in the index. This \
-                 overrides --account-index-exclude-key.",
-            ),
     )
     .arg(
         Arg::with_name("no_accounts_db_snapshots_direct_io")
@@ -862,7 +784,7 @@ fn validators_set(
 mod tests {
     use {
         super::*,
-        crate::cli::thread_args::thread_args,
+        crate::cli,
         std::{
             net::{IpAddr, Ipv4Addr},
             path::PathBuf,
@@ -930,8 +852,7 @@ mod tests {
         args: Vec<&str>,
         expected_args: RunArgs,
     ) {
-        let app = add_args(App::new("run_command"), default_args)
-            .args(&thread_args(&default_args.thread_args));
+        let app = cli::app("test", default_args);
 
         crate::commands::tests::verify_args_struct_by_command::<RunArgs>(
             app,
@@ -1004,8 +925,7 @@ mod tests {
         let keypair = default_run_args.identity_keypair.insecure_clone();
         solana_keypair::write_keypair_file(&keypair, &file).unwrap();
 
-        let app = add_args(App::new("run_command"), &default_args)
-            .args(&thread_args(&default_args.thread_args));
+        let app = cli::app("test", &default_args);
 
         crate::commands::tests::verify_args_struct_by_command_is_error::<RunArgs>(
             app,

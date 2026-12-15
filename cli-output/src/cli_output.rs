@@ -20,10 +20,7 @@ use {
     serde::{Deserialize, Serialize},
     serde_json::{Map, Value},
     solana_account::ReadableAccount,
-    solana_account_decoder::{
-        UiAccountEncoding, UiDataSliceConfig, encode_ui_account,
-        parse_account_data::AccountAdditionalDataV3, parse_token::UiTokenAccount,
-    },
+    solana_account_decoder_client_types::{UiAccount, UiAccountData, UiAccountEncoding},
     solana_bls_signatures::Signature as BLSSignature,
     solana_clap_utils::keypair::SignOnly,
     solana_clock::{Epoch, Slot, UnixTimestamp},
@@ -33,18 +30,16 @@ use {
     solana_native_token::LAMPORTS_PER_SOL,
     solana_pubkey::Pubkey,
     solana_rpc_client_api::response::{
-        RpcAccountBalance, RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount,
-        RpcSupply, RpcVoteAccountInfo,
+        RpcContactInfo, RpcInflationGovernor, RpcInflationRate, RpcKeyedAccount, RpcVoteAccountInfo,
     },
     solana_signature::Signature,
     solana_stake_history::StakeHistoryItem,
     solana_stake_interface::state::{Authorized, Lockup},
     solana_transaction::versioned::VersionedTransaction,
-    solana_transaction_status::{
-        EncodedConfirmedBlock, EncodedTransaction, TransactionConfirmationStatus,
-        UiTransactionStatusMeta,
+    solana_transaction_status_client_types::{
+        EncodedConfirmedBlock, EncodedTransaction, Rewards, TransactionConfirmationStatus,
+        UiTransactionError, UiTransactionStatusMeta,
     },
-    solana_transaction_status_client_types::{Rewards, UiTransactionError},
     solana_vote_program::{
         authorized_voters::AuthorizedVoters,
         vote_state::{
@@ -165,57 +160,22 @@ pub struct CliAccount {
     pub use_lamports_unit: bool,
 }
 
-pub struct CliAccountNewConfig {
-    pub data_encoding: UiAccountEncoding,
-    pub additional_data: Option<AccountAdditionalDataV3>,
-    pub data_slice_config: Option<UiDataSliceConfig>,
-    pub use_lamports_unit: bool,
-}
-
-impl Default for CliAccountNewConfig {
-    fn default() -> Self {
-        Self {
-            data_encoding: UiAccountEncoding::Base64,
-            additional_data: None,
-            data_slice_config: None,
-            use_lamports_unit: false,
-        }
-    }
-}
-
 impl CliAccount {
     pub fn new<T: ReadableAccount>(address: &Pubkey, account: &T, use_lamports_unit: bool) -> Self {
-        Self::new_with_config(
-            address,
-            account,
-            &CliAccountNewConfig {
-                use_lamports_unit,
-                ..CliAccountNewConfig::default()
-            },
-        )
-    }
-
-    pub fn new_with_config<T: ReadableAccount>(
-        address: &Pubkey,
-        account: &T,
-        config: &CliAccountNewConfig,
-    ) -> Self {
-        let CliAccountNewConfig {
-            data_encoding,
-            additional_data,
-            data_slice_config,
-            use_lamports_unit,
-        } = *config;
         Self {
             keyed_account: RpcKeyedAccount {
                 pubkey: address.to_string(),
-                account: encode_ui_account(
-                    address,
-                    account,
-                    data_encoding,
-                    additional_data,
-                    data_slice_config,
-                ),
+                account: UiAccount {
+                    lamports: account.lamports(),
+                    data: UiAccountData::Binary(
+                        BASE64_STANDARD.encode(account.data()),
+                        UiAccountEncoding::Base64,
+                    ),
+                    owner: account.owner().to_string(),
+                    executable: account.executable(),
+                    rent_epoch: account.rent_epoch(),
+                    space: Some(account.data().len() as u64),
+                },
             },
             use_lamports_unit,
         }
@@ -2336,94 +2296,6 @@ impl fmt::Display for CliSignature {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CliAccountBalances {
-    pub accounts: Vec<RpcAccountBalance>,
-}
-
-impl QuietDisplay for CliAccountBalances {}
-impl VerboseDisplay for CliAccountBalances {}
-
-impl fmt::Display for CliAccountBalances {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(
-            f,
-            "{}",
-            style(format!("{:<44}  {}", "Address", "Balance")).bold()
-        )?;
-        for account in &self.accounts {
-            writeln!(
-                f,
-                "{:<44}  {} SOL",
-                account.address,
-                build_balance_message(account.lamports, false, false)
-            )?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliSupply {
-    pub total: u64,
-    pub circulating: u64,
-    pub non_circulating: u64,
-    pub non_circulating_accounts: Vec<String>,
-    #[serde(skip_serializing)]
-    pub print_accounts: bool,
-}
-
-impl From<RpcSupply> for CliSupply {
-    fn from(rpc_supply: RpcSupply) -> Self {
-        Self {
-            total: rpc_supply.total,
-            circulating: rpc_supply.circulating,
-            non_circulating: rpc_supply.non_circulating,
-            non_circulating_accounts: rpc_supply.non_circulating_accounts,
-            print_accounts: false,
-        }
-    }
-}
-
-impl QuietDisplay for CliSupply {}
-impl VerboseDisplay for CliSupply {}
-
-impl fmt::Display for CliSupply {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln_name_value(
-            f,
-            "Total:",
-            &format!("{} SOL", build_balance_message(self.total, false, false)),
-        )?;
-        writeln_name_value(
-            f,
-            "Circulating:",
-            &format!(
-                "{} SOL",
-                build_balance_message(self.circulating, false, false)
-            ),
-        )?;
-        writeln_name_value(
-            f,
-            "Non-Circulating:",
-            &format!(
-                "{} SOL",
-                build_balance_message(self.non_circulating, false, false)
-            ),
-        )?;
-        if self.print_accounts {
-            writeln!(f)?;
-            writeln_name_value(f, "Non-Circulating Accounts:", " ")?;
-            for account in &self.non_circulating_accounts {
-                writeln!(f, "  {account}")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CliFeesInner {
     pub slot: Slot,
     pub blockhash: String,
@@ -2490,50 +2362,6 @@ impl CliFees {
     }
     pub fn none() -> Self {
         Self { inner: None }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliTokenAccount {
-    pub address: String,
-    #[serde(flatten)]
-    pub token_account: UiTokenAccount,
-}
-
-impl QuietDisplay for CliTokenAccount {}
-impl VerboseDisplay for CliTokenAccount {}
-
-impl fmt::Display for CliTokenAccount {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        writeln!(f)?;
-        writeln_name_value(f, "Address:", &self.address)?;
-        let account = &self.token_account;
-        writeln_name_value(
-            f,
-            "Balance:",
-            &account.token_amount.real_number_string_trimmed(),
-        )?;
-        let mint = format!(
-            "{}{}",
-            account.mint,
-            if account.is_native { " (native)" } else { "" }
-        );
-        writeln_name_value(f, "Mint:", &mint)?;
-        writeln_name_value(f, "Owner:", &account.owner)?;
-        writeln_name_value(f, "State:", &format!("{:?}", account.state))?;
-        if let Some(delegate) = &account.delegate {
-            writeln!(f, "Delegation:")?;
-            writeln_name_value(f, "  Delegate:", delegate)?;
-            let allowance = account.delegated_amount.as_ref().unwrap();
-            writeln_name_value(f, "  Allowance:", &allowance.real_number_string_trimmed())?;
-        }
-        writeln_name_value(
-            f,
-            "Close authority:",
-            account.close_authority.as_ref().unwrap_or(&String::new()),
-        )?;
-        Ok(())
     }
 }
 

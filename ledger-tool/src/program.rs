@@ -10,14 +10,16 @@ use {
     solana_ledger::blockstore_options::AccessType,
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_program_runtime::{
+        abi::ABI,
         create_vm,
         invoke_context::{BpfAllocator, InvokeContext},
-        loaded_programs::ProgramRuntimeEnvironment,
         memory_context::MemoryContext,
-        program_cache_entry::{
-            DELAY_VISIBILITY_SLOT_OFFSET, ProgramCacheEntry, ProgramCacheEntryType,
+        program_cache::{
+            DELAY_VISIBILITY_SLOT_OFFSET,
+            entry::{ProgramCacheEntry, ProgramCacheEntryType},
+            env::ProgramRuntimeEnvironment,
+            metrics::LoadProgramMetrics,
         },
-        program_metrics::LoadProgramMetrics,
         serialization::{SerializationResult, serialize_parameters},
         with_mock_invoke_context,
     },
@@ -462,11 +464,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     let program_index: u16 = instruction_accounts.len().try_into().unwrap();
     transaction_accounts.push((
         loader_id,
-        AccountSharedData::new(0, 0, &solana_sdk_ids::native_loader::id()),
+        AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
     ));
     transaction_accounts.push((
         program_id, // ID of the loaded program. It can modify accounts with the same owner key
-        AccountSharedData::new(0, 0, &loader_id),
+        AccountSharedData::empty(0, &loader_id),
     ));
     let epoch_schedule_account = AccountSharedData::new_data_with_space(
         1,
@@ -511,6 +513,7 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
             .transaction_context
             .get_current_instruction_context()
             .unwrap(),
+        ABI::V1,
         false, // virtual_address_space_adjustments
         false, // account_data_direct_mapping
         false, // direct_account_pointers_in_program_input

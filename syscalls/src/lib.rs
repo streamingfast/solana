@@ -21,19 +21,20 @@ use {
     solana_instruction::{AccountMeta, ProcessedSiblingInstruction},
     solana_instruction_error::InstructionError,
     solana_keccak_hasher as keccak, solana_poseidon as poseidon,
-    solana_program_entrypoint::{BPF_ALIGN_OF_U128, SUCCESS},
+    solana_program_entrypoint::SUCCESS,
     solana_program_runtime::{
+        abi::ABI,
         cpi::CpiError,
         execution_budget::{SVMTransactionExecutionBudget, SVMTransactionExecutionCost},
         invoke_context::InvokeContext,
-        loaded_programs::ProgramRuntimeEnvironment,
         memory::{MemoryTranslationError, translate_vm_slice},
-        stable_log, translate_inner, translate_slice_inner, translate_type_inner,
+        program_cache::env::ProgramRuntimeEnvironment,
+        stable_log, translate_slice_inner, translate_type_inner,
     },
     solana_pubkey::{MAX_SEED_LEN, MAX_SEEDS, PUBKEY_BYTES, Pubkey, PubkeyError},
     solana_sbpf::{
         ebpf,
-        memory_region::{AccessType, MemoryMapping},
+        memory_region::{AccessType, MemoryMapping, map_with_access_violation_handler},
         program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
         vm::Config,
     },
@@ -48,7 +49,7 @@ use {
     solana_transaction_context::vm_slice::VmSlice,
     std::{
         alloc::Layout,
-        mem::{MaybeUninit, align_of, size_of},
+        mem::{MaybeUninit, size_of},
         str::{Utf8Error, from_utf8},
     },
     thiserror::Error as ThisError,
@@ -340,14 +341,12 @@ pub fn create_program_runtime_environment(
     let config = Config {
         max_call_depth: compute_budget.max_call_depth,
         stack_frame_size: compute_budget.stack_frame_size,
-        enable_stack_frame_gaps: !feature_set.virtual_address_space_adjustments,
         instruction_meter_checkpoint_distance: 10000,
         enable_symbol_and_section_labels: debugging_features,
         reject_broken_elfs: reject_deployment_of_broken_elfs,
         noop_instruction_rate: 256,
         sanitize_user_provided_values: true,
         enabled_sbpf_versions: min_sbpf_version..=max_sbpf_version,
-        optimize_rodata: false,
         aligned_memory_mapping: !feature_set.virtual_address_space_adjustments,
         aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         reject_unregistered_static_syscalls: false,
@@ -527,33 +526,23 @@ pub fn create_program_runtime_environment(
     Ok(ProgramRuntimeEnvironment::from(result))
 }
 
-fn translate_type<T>(
-    memory_mapping: &MemoryMapping,
-    vm_addr: u64,
-    check_aligned: bool,
-) -> Result<&T, Error> {
-    translate_type_inner!(memory_mapping, AccessType::Load, vm_addr, T, check_aligned)
+fn translate_type<T>(memory_mapping: &MemoryMapping, vm_addr: u64, abi: ABI) -> Result<&T, Error> {
+    translate_type_inner!(memory_mapping, AccessType::Load, vm_addr, T, abi)
 }
 fn translate_slice<T>(
     memory_mapping: &MemoryMapping,
     vm_addr: u64,
     len: u64,
-    check_aligned: bool,
+    abi: ABI,
 ) -> Result<&[T], Error> {
-    translate_slice_inner!(
-        memory_mapping,
-        AccessType::Load,
-        vm_addr,
-        len,
-        T,
-        check_aligned,
+    translate_slice_inner!(memory_mapping, AccessType::Load, vm_addr, len, T, abi).map(
+        |value| unsafe {
+            // SAFETY: `translate_slice_inner` is guaranteed to return a dereferenceable memory region.
+            // This is producing a shared/read-only slice to the memory, so the uniqueness invariants
+            // aren't relevant.
+            &*value
+        },
     )
-    .map(|value| unsafe {
-        // SAFETY: `translate_slice_inner` is guaranteed to return a dereferenceable memory region.
-        // This is producing a shared/read-only slice to the memory, so the uniqueness invariants
-        // aren't relevant.
-        &*value
-    })
 }
 
 /// Take a virtual pointer to a string (points to SBF VM memory space), translate it
@@ -562,10 +551,10 @@ fn translate_string_and_do(
     memory_mapping: &MemoryMapping,
     addr: u64,
     len: u64,
-    check_aligned: bool,
+    abi: ABI,
     work: &mut dyn FnMut(&str) -> Result<u64, Error>,
 ) -> Result<u64, Error> {
-    let buf = translate_slice::<u8>(memory_mapping, addr, len, check_aligned)?;
+    let buf = translate_slice::<u8>(memory_mapping, addr, len, abi)?;
     match from_utf8(buf) {
         Ok(message) => work(message),
         Err(err) => Err(SyscallError::InvalidString(err, buf.to_vec()).into()),
@@ -577,9 +566,9 @@ fn translate_string_and_do(
 fn translate_type_mut<T>(
     memory_mapping: &MemoryMapping,
     vm_addr: u64,
-    check_aligned: bool,
+    abi: ABI,
 ) -> Result<&mut T, Error> {
-    translate_type_inner!(memory_mapping, AccessType::Store, vm_addr, T, check_aligned)
+    translate_type_inner!(memory_mapping, AccessType::Store, vm_addr, T, abi)
 }
 // Do not use this directly
 #[expect(clippy::mut_from_ref)]
@@ -587,34 +576,28 @@ fn translate_slice_mut<T>(
     memory_mapping: &MemoryMapping,
     vm_addr: u64,
     len: u64,
-    check_aligned: bool,
+    abi: ABI,
 ) -> Result<&mut [T], Error> {
-    translate_slice_inner!(
-        memory_mapping,
-        AccessType::Store,
-        vm_addr,
-        len,
-        T,
-        check_aligned,
+    translate_slice_inner!(memory_mapping, AccessType::Store, vm_addr, len, T, abi).map(
+        |p| unsafe {
+            // SAFETY: `translate_slice_inner` is guaranteed to return a dereferenceable memory region.
+            // `translate_mut`, which is the only use of this function ensures that the ranges are
+            // non-overlapping.
+            &mut *p
+        },
     )
-    .map(|p| unsafe {
-        // SAFETY: `translate_slice_inner` is guaranteed to return a dereferenceable memory region.
-        // `translate_mut`, which is the only use of this function ensures that the ranges are
-        // non-overlapping.
-        &mut *p
-    })
 }
 
 fn touch_type_mut<T>(invoke_context: &mut InvokeContext, vm_addr: u64) -> Result<(), Error> {
-    let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-    translate_inner!(
-        memory_mapping,
-        map_with_access_violation_handler,
+    map_with_access_violation_handler(
+        invoke_context,
         AccessType::Store,
         vm_addr,
         size_of::<T>() as u64,
     )
+    .map_err(|err| err.into())
     .map(|_| ())
+    .into()
 }
 fn touch_slice_mut<T>(
     invoke_context: &mut InvokeContext,
@@ -624,15 +607,15 @@ fn touch_slice_mut<T>(
     if element_count == 0 {
         return Ok(());
     }
-    let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-    translate_inner!(
-        memory_mapping,
-        map_with_access_violation_handler,
+    map_with_access_violation_handler(
+        invoke_context,
         AccessType::Store,
         vm_addr,
         element_count.saturating_mul(size_of::<T>() as u64),
     )
+    .map_err(|err| err.into())
     .map(|_| ())
+    .into()
 }
 
 // No other translated references can be live when calling this.
@@ -653,32 +636,32 @@ macro_rules! translate_mut {
             $vm_addr,
         )?
     };
-    (internal, $memory_mapping:expr, $check_aligned:expr, &mut [$T:ty], $vm_addr_and_element_count:expr) => {{
+    (internal, $memory_mapping:expr, $abi:expr, &mut [$T:ty], $vm_addr_and_element_count:expr) => {{
         let slice = translate_slice_mut::<$T>(
             $memory_mapping,
             $vm_addr_and_element_count.0,
             $vm_addr_and_element_count.1,
-            $check_aligned,
+            $abi,
         )?;
         let host_addr = slice.as_ptr().addr();
         (slice, host_addr, std::mem::size_of::<$T>().saturating_mul($vm_addr_and_element_count.1 as usize))
     }};
-    (internal, $memory_mapping:expr, $check_aligned:expr, &mut $T:ty, $vm_addr:expr) => {{
+    (internal, $memory_mapping:expr, $abi:expr, &mut $T:ty, $vm_addr:expr) => {{
         let reference = translate_type_mut::<$T>(
             $memory_mapping,
             $vm_addr,
-            $check_aligned,
+            $abi,
         )?;
         let host_addr = reference as *const _ as usize;
         (reference, host_addr, std::mem::size_of::<$T>())
     }};
-    ($invoke_context:expr, $check_aligned:expr, $(let $binding:ident : (&mut $($T:tt)+) = map($vm_addr:expr $(, $element_count:expr)?) $try:tt;)+) => {
+    ($invoke_context:expr, $abi:expr, $(let $binding:ident : (&mut $($T:tt)+) = map($vm_addr:expr $(, $element_count:expr)?) $try:tt;)+) => {
         // This ensures that all the parameters are collected first so that if they depend on previous translations
         $(let $binding = ($vm_addr $(, $element_count)?);)+
         // they are not invalidated by the following translations here:
         $(translate_mut!(internal, $invoke_context, &mut $($T)+, $binding);)+
         let memory_mapping = $invoke_context.memory_contexts.memory_mapping()?;
-        $(let $binding = translate_mut!(internal, memory_mapping, $check_aligned, &mut $($T)+, $binding);)+
+        $(let $binding = translate_mut!(internal, memory_mapping, $abi, &mut $($T)+, $binding);)+
         let host_ranges = [
             $(($binding.1, $binding.2),)+
         ];
@@ -727,12 +710,12 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPanic {
     ) -> Result<u64, Error> {
         invoke_context.consume_checked(len)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         translate_string_and_do(
             invoke_context.memory_contexts.memory_mapping()?,
             file,
             len,
-            check_aligned,
+            abi,
             &mut |string: &str| Err(SyscallError::Panic(string.to_string(), line, column).into()),
         )
     }
@@ -755,11 +738,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAllocFree {
         _: u64,
         _: u64,
     ) -> Result<u64, Error> {
-        let align = if invoke_context.get_check_aligned() {
-            BPF_ALIGN_OF_U128
-        } else {
-            align_of::<u8>()
-        };
+        let align = invoke_context.abi().alignment();
         let Ok(layout) = Layout::from_size_align(size as usize, align) else {
             return Ok(0);
         };
@@ -784,10 +763,10 @@ fn translate_and_check_program_address_inputs(
     seeds_len: u64,
     program_id_addr: u64,
     memory_mapping: &mut MemoryMapping,
-    check_aligned: bool,
+    abi: ABI,
 ) -> Result<(Vec<&[u8]>, &Pubkey), Error> {
     let untranslated_seeds =
-        translate_slice::<VmSlice<u8>>(memory_mapping, seeds_addr, seeds_len, check_aligned)?;
+        translate_slice::<VmSlice<u8>>(memory_mapping, seeds_addr, seeds_len, abi)?;
     if untranslated_seeds.len() > MAX_SEEDS {
         return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
     }
@@ -797,10 +776,10 @@ fn translate_and_check_program_address_inputs(
             if untranslated_seed.len() > MAX_SEED_LEN as u64 {
                 return Err(SyscallError::BadSeeds(PubkeyError::MaxSeedLengthExceeded).into());
             }
-            translate_vm_slice(untranslated_seed, memory_mapping, check_aligned)
+            translate_vm_slice(untranslated_seed, memory_mapping, abi)
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let program_id = translate_type::<Pubkey>(memory_mapping, program_id_addr, check_aligned)?;
+    let program_id = translate_type::<Pubkey>(memory_mapping, program_id_addr, abi)?;
     Ok((seeds, program_id))
 }
 
@@ -821,14 +800,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCreateProgramAd
             .create_program_address_units;
         invoke_context.consume_checked(cost)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
         let (seeds, program_id) = translate_and_check_program_address_inputs(
             seeds_addr,
             seeds_len,
             program_id_addr,
             memory_mapping,
-            check_aligned,
+            abi,
         )?;
 
         let Ok(new_address) = Pubkey::create_program_address(&seeds, program_id) else {
@@ -836,7 +815,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCreateProgramAd
         };
         translate_mut!(
             invoke_context,
-            check_aligned,
+            abi,
             let address: (&mut [MaybeUninit<u8>]) = map(address_addr, std::mem::size_of::<Pubkey>() as u64)?;
         );
         address.write_copy_of_slice(new_address.as_ref());
@@ -861,14 +840,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallTryFindProgramA
             .create_program_address_units;
         invoke_context.consume_checked(cost)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
         let (seeds, program_id) = translate_and_check_program_address_inputs(
             seeds_addr,
             seeds_len,
             program_id_addr,
             memory_mapping,
-            check_aligned,
+            abi,
         )?;
 
         let mut bump_seed = [u8::MAX];
@@ -882,7 +861,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallTryFindProgramA
                 {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let bump_seed_ref: (&mut MaybeUninit<u8>) = map(bump_seed_addr)?;
                         let address: (&mut [MaybeUninit<u8>]) = map(address_addr, std::mem::size_of::<Pubkey>() as u64)?;
                     );
@@ -901,6 +880,32 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallTryFindProgramA
     }
 }
 
+fn recover_secp256k1_pubkey(
+    hash: &[u8],
+    recovery_id_val: u64,
+    signature: &[u8],
+) -> Result<[u8; 65], Secp256k1RecoverError> {
+    if hash.len() != keccak::HASH_BYTES {
+        return Err(Secp256k1RecoverError::InvalidHash);
+    }
+    let adjusted_recovery_id: u8 = recovery_id_val
+        .try_into()
+        .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
+    let recovery_id = k256::ecdsa::RecoveryId::try_from(adjusted_recovery_id)
+        .map_err(|_| Secp256k1RecoverError::InvalidRecoveryId)?;
+    let signature = k256::ecdsa::Signature::try_from(signature)
+        .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
+
+    // Recovery only: this neither verifies the signature against the recovered
+    // key nor requires a low-S signature, so malleable signatures are accepted
+    // just like `libsecp256k1` did.
+    let public_key = k256::ecdsa::VerifyingKey::recover_from_prehash(hash, &signature, recovery_id)
+        .map_err(|_| Secp256k1RecoverError::InvalidSignature)?;
+    let mut serialized = [0u8; 65];
+    serialized.copy_from_slice(public_key.to_sec1_point(false).as_bytes());
+    Ok(serialized)
+}
+
 /// secp256k1_recover
 pub struct SyscallSecp256k1Recover {}
 impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallSecp256k1Recover {
@@ -916,53 +921,34 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallSecp256k1Recove
         let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
         invoke_context.consume_checked(cost)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
 
         {
             // Just a check that this maps correctly for error compatibility with old code.
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let _result: (&mut [MaybeUninit<u8>]) =
                     map(result_addr, SECP256K1_PUBLIC_KEY_LENGTH as u64)?;
             );
         }
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let hash = translate_slice::<u8>(
-            memory_mapping,
-            hash_addr,
-            keccak::HASH_BYTES as u64,
-            check_aligned,
-        )?;
+        let hash =
+            translate_slice::<u8>(memory_mapping, hash_addr, keccak::HASH_BYTES as u64, abi)?;
         let signature = translate_slice::<u8>(
             memory_mapping,
             signature_addr,
             SECP256K1_SIGNATURE_LENGTH as u64,
-            check_aligned,
+            abi,
         )?;
-
-        let Ok(message) = libsecp256k1::Message::parse_slice(hash) else {
-            return Ok(Secp256k1RecoverError::InvalidHash.into());
-        };
-        let Ok(adjusted_recover_id_val) = recovery_id_val.try_into() else {
-            return Ok(Secp256k1RecoverError::InvalidRecoveryId.into());
-        };
-        let Ok(recovery_id) = libsecp256k1::RecoveryId::parse(adjusted_recover_id_val) else {
-            return Ok(Secp256k1RecoverError::InvalidRecoveryId.into());
-        };
-        let Ok(signature) = libsecp256k1::Signature::parse_standard_slice(signature) else {
-            return Ok(Secp256k1RecoverError::InvalidSignature.into());
-        };
-        let public_key = match libsecp256k1::recover(&message, &signature, &recovery_id) {
-            Ok(key) => key.serialize(),
-            Err(_) => {
-                return Ok(Secp256k1RecoverError::InvalidSignature.into());
-            }
+        let public_key = match recover_secp256k1_pubkey(hash, recovery_id_val, signature) {
+            Ok(public_key) => public_key,
+            Err(err) => return Ok(err.into()),
         };
 
         translate_mut!(
             invoke_context,
-            check_aligned,
+            abi,
             let result: (&mut [MaybeUninit<u8>]) =
                 map(result_addr, SECP256K1_PUBLIC_KEY_LENGTH as u64)?;
         );
@@ -1000,7 +986,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
             return Err(SyscallError::InvalidAttribute.into());
         }
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
         match curve_id {
             CURVE25519_EDWARDS => {
@@ -1009,11 +995,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
                     .curve25519_edwards_validate_point_cost;
                 invoke_context.consume_checked(cost)?;
 
-                let point = translate_type::<edwards::PodEdwardsPoint>(
-                    memory_mapping,
-                    point_addr,
-                    check_aligned,
-                )?;
+                let point =
+                    translate_type::<edwards::PodEdwardsPoint>(memory_mapping, point_addr, abi)?;
 
                 if edwards::validate_edwards(point) {
                     Ok(0)
@@ -1030,7 +1013,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
                 let point = translate_type::<ristretto::PodRistrettoPoint>(
                     memory_mapping,
                     point_addr,
-                    check_aligned,
+                    abi,
                 )?;
 
                 if ristretto::validate_ristretto(point) {
@@ -1048,7 +1031,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
                 let point = translate_type::<solana_bls12_381_syscall::PodG1Point>(
                     memory_mapping,
                     point_addr,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let endianness = if curve_id == BLS12_381_G1_LE {
@@ -1076,7 +1059,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
                 let point = translate_type::<solana_bls12_381_syscall::PodG2Point>(
                     memory_mapping,
                     point_addr,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let endianness = if curve_id == BLS12_381_G2_LE {
@@ -1104,8 +1087,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePointValid
                 } else {
                     Endianness::Big
                 };
-                let point_input =
-                    translate_type::<[u8; 64]>(memory_mapping, point_addr, check_aligned)?;
+                let point_input = translate_type::<[u8; 64]>(memory_mapping, point_addr, abi)?;
 
                 if AffinePoint::from_uncompressed(point_input, endianness).is_some() {
                     Ok(SUCCESS)
@@ -1149,7 +1131,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
             return Err(SyscallError::InvalidAttribute.into());
         }
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         match curve_id {
             BLS12_381_G1_LE | BLS12_381_G1_BE => {
                 let cost = invoke_context
@@ -1158,11 +1140,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
                 invoke_context.consume_checked(cost)?;
 
                 let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                let compressed_point = translate_type::<PodBLSG1Compressed>(
-                    memory_mapping,
-                    point_addr,
-                    check_aligned,
-                )?;
+                let compressed_point =
+                    translate_type::<PodBLSG1Compressed>(memory_mapping, point_addr, abi)?;
 
                 let endianness = if curve_id == BLS12_381_G1_LE {
                     solana_bls12_381_syscall::Endianness::LE
@@ -1177,7 +1156,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
                 ) {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_ref_mut: (&mut MaybeUninit<PodBLSG1Point>) = map(result_addr)?;
                     );
                     result_ref_mut.write(affine_point);
@@ -1193,11 +1172,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
                 invoke_context.consume_checked(cost)?;
 
                 let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                let compressed_point = translate_type::<PodBLSG2Compressed>(
-                    memory_mapping,
-                    point_addr,
-                    check_aligned,
-                )?;
+                let compressed_point =
+                    translate_type::<PodBLSG2Compressed>(memory_mapping, point_addr, abi)?;
 
                 let endianness = if curve_id == BLS12_381_G2_LE {
                     solana_bls12_381_syscall::Endianness::LE
@@ -1212,7 +1188,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
                 ) {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_ref_mut: (&mut MaybeUninit<PodBLSG2Point>) = map(result_addr)?;
                     );
                     result_ref_mut.write(affine_point);
@@ -1234,15 +1210,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveDecompress
                 };
                 let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
 
-                let compressed_input =
-                    translate_type::<[u8; 33]>(memory_mapping, point_addr, check_aligned)?;
+                let compressed_input = translate_type::<[u8; 33]>(memory_mapping, point_addr, abi)?;
 
                 if let Some(affine_point) =
                     AffinePoint::from_compressed(compressed_input, endianness)
                 {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_ref_mut: (&mut MaybeUninit<[u8; 64]>) = map(result_addr)?;
                     );
                     result_ref_mut.write(affine_point.to_uncompressed(endianness));
@@ -1293,7 +1268,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
             return Err(SyscallError::InvalidAttribute.into());
         }
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         match curve_id {
             CURVE25519_EDWARDS => match group_op {
                 GROUP_OP_ADD => {
@@ -1303,21 +1278,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let left_point = translate_type::<PodEdwardsPoint>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let right_point = translate_type::<PodEdwardsPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let left_point =
+                        translate_type::<PodEdwardsPoint>(memory_mapping, left_input_addr, abi)?;
+                    let right_point =
+                        translate_type::<PodEdwardsPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) = edwards::add_edwards(left_point, right_point) {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodEdwardsPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1333,21 +1302,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let left_point = translate_type::<PodEdwardsPoint>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let right_point = translate_type::<PodEdwardsPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let left_point =
+                        translate_type::<PodEdwardsPoint>(memory_mapping, left_input_addr, abi)?;
+                    let right_point =
+                        translate_type::<PodEdwardsPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) = edwards::subtract_edwards(left_point, right_point) {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodEdwardsPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1363,21 +1326,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let scalar = translate_type::<scalar::PodScalar>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let input_point = translate_type::<PodEdwardsPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let scalar =
+                        translate_type::<scalar::PodScalar>(memory_mapping, left_input_addr, abi)?;
+                    let input_point =
+                        translate_type::<PodEdwardsPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) = edwards::multiply_edwards(scalar, input_point) {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodEdwardsPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1397,21 +1354,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let left_point = translate_type::<PodRistrettoPoint>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let right_point = translate_type::<PodRistrettoPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let left_point =
+                        translate_type::<PodRistrettoPoint>(memory_mapping, left_input_addr, abi)?;
+                    let right_point =
+                        translate_type::<PodRistrettoPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) = ristretto::add_ristretto(left_point, right_point) {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodRistrettoPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1427,23 +1378,17 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let left_point = translate_type::<PodRistrettoPoint>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let right_point = translate_type::<PodRistrettoPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let left_point =
+                        translate_type::<PodRistrettoPoint>(memory_mapping, left_input_addr, abi)?;
+                    let right_point =
+                        translate_type::<PodRistrettoPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) =
                         ristretto::subtract_ristretto(left_point, right_point)
                     {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodRistrettoPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1459,21 +1404,15 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                     invoke_context.consume_checked(cost)?;
 
                     let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                    let scalar = translate_type::<scalar::PodScalar>(
-                        memory_mapping,
-                        left_input_addr,
-                        check_aligned,
-                    )?;
-                    let input_point = translate_type::<PodRistrettoPoint>(
-                        memory_mapping,
-                        right_input_addr,
-                        check_aligned,
-                    )?;
+                    let scalar =
+                        translate_type::<scalar::PodScalar>(memory_mapping, left_input_addr, abi)?;
+                    let input_point =
+                        translate_type::<PodRistrettoPoint>(memory_mapping, right_input_addr, abi)?;
 
                     if let Some(result_point) = ristretto::multiply_ristretto(scalar, input_point) {
                         translate_mut!(
                             invoke_context,
-                            check_aligned,
+                            abi,
                             let result_point_ref_mut: (&mut MaybeUninit<PodRistrettoPoint>) = map(result_point_addr)?;
                         );
                         result_point_ref_mut.write(result_point);
@@ -1498,16 +1437,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let left_point = translate_type::<PodBLSG1Point>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let right_point = translate_type::<PodBLSG1Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let left_point =
+                            translate_type::<PodBLSG1Point>(memory_mapping, left_input_addr, abi)?;
+                        let right_point =
+                            translate_type::<PodBLSG1Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g1_addition_unchecked(
@@ -1519,7 +1452,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG1Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1535,16 +1468,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let left_point = translate_type::<PodBLSG1Point>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let right_point = translate_type::<PodBLSG1Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let left_point =
+                            translate_type::<PodBLSG1Point>(memory_mapping, left_input_addr, abi)?;
+                        let right_point =
+                            translate_type::<PodBLSG1Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g1_subtraction_unchecked(
@@ -1556,7 +1483,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG1Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1572,16 +1499,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let scalar = translate_type::<PodBLSScalar>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let point = translate_type::<PodBLSG1Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let scalar =
+                            translate_type::<PodBLSScalar>(memory_mapping, left_input_addr, abi)?;
+                        let point =
+                            translate_type::<PodBLSG1Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g1_multiplication(
@@ -1593,7 +1514,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG1Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1620,16 +1541,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let left_point = translate_type::<PodBLSG2Point>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let right_point = translate_type::<PodBLSG2Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let left_point =
+                            translate_type::<PodBLSG2Point>(memory_mapping, left_input_addr, abi)?;
+                        let right_point =
+                            translate_type::<PodBLSG2Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g2_addition_unchecked(
@@ -1641,7 +1556,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG2Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1657,16 +1572,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let left_point = translate_type::<PodBLSG2Point>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let right_point = translate_type::<PodBLSG2Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let left_point =
+                            translate_type::<PodBLSG2Point>(memory_mapping, left_input_addr, abi)?;
+                        let right_point =
+                            translate_type::<PodBLSG2Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g2_subtraction_unchecked(
@@ -1678,7 +1587,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG2Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1694,16 +1603,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let scalar = translate_type::<PodBLSScalar>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let point = translate_type::<PodBLSG2Point>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let scalar =
+                            translate_type::<PodBLSScalar>(memory_mapping, left_input_addr, abi)?;
+                        let point =
+                            translate_type::<PodBLSG2Point>(memory_mapping, right_input_addr, abi)?;
 
                         if let Some(result_point) =
                             solana_bls12_381_syscall::bls12_381_g2_multiplication(
@@ -1715,7 +1618,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut: (&mut MaybeUninit<PodBLSG2Point>) = map(result_point_addr)?;
                             );
                             result_point_ref_mut.write(result_point);
@@ -1744,16 +1647,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let left_input = translate_type::<[u8; 64]>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let right_input = translate_type::<[u8; 64]>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let left_input =
+                            translate_type::<[u8; 64]>(memory_mapping, left_input_addr, abi)?;
+                        let right_input =
+                            translate_type::<[u8; 64]>(memory_mapping, right_input_addr, abi)?;
 
                         let left_point = AffinePoint::from_uncompressed(left_input, endianness);
                         let right_point = AffinePoint::from_uncompressed(right_input, endianness);
@@ -1768,7 +1665,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
 
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut:
                                     (&mut MaybeUninit<[u8; 64]>) = map(result_point_addr)?;
                             );
@@ -1783,16 +1680,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         invoke_context.consume_checked(cost)?;
 
                         let memory_mapping = invoke_context.memory_contexts.memory_mapping_mut()?;
-                        let scalar_input = translate_type::<[u8; 32]>(
-                            memory_mapping,
-                            left_input_addr,
-                            check_aligned,
-                        )?;
-                        let point_input = translate_type::<[u8; 64]>(
-                            memory_mapping,
-                            right_input_addr,
-                            check_aligned,
-                        )?;
+                        let scalar_input =
+                            translate_type::<[u8; 32]>(memory_mapping, left_input_addr, abi)?;
+                        let point_input =
+                            translate_type::<[u8; 64]>(memory_mapping, right_input_addr, abi)?;
 
                         let mut scalar = *scalar_input;
                         if endianness == Endianness::Little {
@@ -1807,7 +1698,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveGroupOps {
                         if let Some(result_point) = result_point {
                             translate_mut!(
                                 invoke_context,
-                                check_aligned,
+                                abi,
                                 let result_point_ref_mut:
                                     (&mut MaybeUninit<[u8; 64]>) = map(result_point_addr)?;
                             );
@@ -1865,7 +1756,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
             return Err(SyscallError::InvalidAttribute.into());
         }
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         match curve_id {
             CURVE25519_EDWARDS => {
                 let cost = invoke_context
@@ -1884,20 +1775,20 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                     memory_mapping,
                     scalars_addr,
                     points_len,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let points = translate_slice::<PodEdwardsPoint>(
                     memory_mapping,
                     points_addr,
                     points_len,
-                    check_aligned,
+                    abi,
                 )?;
 
                 if let Some(result_point) = edwards::multiscalar_multiply_edwards(scalars, points) {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_point_ref_mut: (&mut MaybeUninit<PodEdwardsPoint>) = map(result_point_addr)?;
                     );
                     result_point_ref_mut.write(result_point);
@@ -1924,14 +1815,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                     memory_mapping,
                     scalars_addr,
                     points_len,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let points = translate_slice::<PodRistrettoPoint>(
                     memory_mapping,
                     points_addr,
                     points_len,
-                    check_aligned,
+                    abi,
                 )?;
 
                 if let Some(result_point) =
@@ -1939,7 +1830,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                 {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_point_ref_mut: (&mut MaybeUninit<PodRistrettoPoint>) = map(result_point_addr)?;
                     );
                     result_point_ref_mut.write(result_point);
@@ -1968,19 +1859,11 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                     Endianness::Big
                 };
 
-                let scalars_input = translate_slice::<[u8; 32]>(
-                    memory_mapping,
-                    scalars_addr,
-                    points_len,
-                    check_aligned,
-                )?;
+                let scalars_input =
+                    translate_slice::<[u8; 32]>(memory_mapping, scalars_addr, points_len, abi)?;
 
-                let points_input = translate_slice::<[u8; 64]>(
-                    memory_mapping,
-                    points_addr,
-                    points_len,
-                    check_aligned,
-                )?;
+                let points_input =
+                    translate_slice::<[u8; 64]>(memory_mapping, points_addr, points_len, abi)?;
 
                 let mut scalars = Vec::with_capacity(points_len as usize);
                 let mut points = Vec::with_capacity(points_len as usize);
@@ -2007,7 +1890,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurveMultiscala
                 {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_point_ref_mut: (&mut MaybeUninit<[u8; 64]>) = map(result_point_addr)?;
                     );
                     result_point_ref_mut.write(result_point.to_uncompressed(endianness));
@@ -2045,7 +1928,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePairingMap
             solana_define_syscall::curve_constants::*,
         };
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         match curve_id {
             BLS12_381_LE | BLS12_381_BE => {
                 let execution_cost = invoke_context.get_execution_cost();
@@ -2061,14 +1944,14 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePairingMap
                     memory_mapping,
                     g1_points_addr,
                     num_pairs,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let g2_points = translate_slice::<PodBLSG2Point>(
                     memory_mapping,
                     g2_points_addr,
                     num_pairs,
-                    check_aligned,
+                    abi,
                 )?;
 
                 let endianness = if curve_id == BLS12_381_LE {
@@ -2085,7 +1968,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallCurvePairingMap
                 ) {
                     translate_mut!(
                         invoke_context,
-                        check_aligned,
+                        abi,
                         let result_ref_mut: (&mut MaybeUninit<PodBLSGtElement>) = map(result_addr)?;
                     );
                     result_ref_mut.write(gt_element);
@@ -2126,9 +2009,9 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallSetReturnData {
         let return_data = if len == 0 {
             Vec::new()
         } else {
-            let check_aligned = invoke_context.get_check_aligned();
+            let abi = invoke_context.abi();
             let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-            translate_slice::<u8>(memory_mapping, addr, len, check_aligned)?.to_vec()
+            translate_slice::<u8>(memory_mapping, addr, len, abi)?.to_vec()
         };
         let transaction_context = &mut invoke_context.transaction_context;
         let program_id = *transaction_context
@@ -2165,10 +2048,10 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetReturnData {
                 .checked_div(execution_cost.cpi_bytes_per_unit)
                 .unwrap_or(u64::MAX);
             invoke_context.consume_checked(cost)?;
-            let check_aligned = invoke_context.get_check_aligned();
+            let abi = invoke_context.abi();
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let to_slice: (&mut [MaybeUninit<u8>]) = map(return_data_addr, length)?;
                 let program_id_result: (&mut MaybeUninit<Pubkey>) = map(program_id_addr)?;
             );
@@ -2249,11 +2132,11 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetProcessedSib
             }
         }
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         if let Some(index_in_trace) = found_index_in_trace {
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let result_header: (&mut ProcessedSiblingInstruction) = map(meta_addr)?;
             );
 
@@ -2266,7 +2149,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetProcessedSib
             if result_header.data_len == data_len && result_header.accounts_len == accounts_len {
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let program_id: (&mut MaybeUninit<Pubkey>) = map(program_id_addr)?;
                     let data: (&mut [MaybeUninit<u8>]) = map(data_addr, result_header.data_len)?;
                     let accounts: (&mut [MaybeUninit<AccountMeta>]) = map(accounts_addr, result_header.accounts_len)?;
@@ -2412,17 +2295,17 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128 {
 
         invoke_context.consume_checked(cost)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         {
             // Just a check that this maps correctly for error compatibility with old code.
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let _result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
             );
         }
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let input = translate_slice::<u8>(memory_mapping, input_addr, input_size, check_aligned)?;
+        let input = translate_slice::<u8>(memory_mapping, input_addr, input_size, abi)?;
 
         let result_point = match group_op {
             ALT_BN128_G1_ADD_BE => {
@@ -2472,7 +2355,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128 {
             Ok(point) => {
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&point);
@@ -2495,7 +2378,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
         _arg4: u64,
         _arg5: u64,
     ) -> Result<u64, Error> {
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
 
         // Charge the flat base cost of the syscall up front, before doing any
         // translation or work that could fail without being paid for.
@@ -2504,8 +2387,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
         invoke_context.consume_checked(base_cost)?;
 
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let params =
-            *translate_type::<BigModExpParams>(memory_mapping, params_addr, check_aligned)?;
+        let params = *translate_type::<BigModExpParams>(memory_mapping, params_addr, abi)?;
 
         if params.base_len > BIG_MOD_EXP_MAX_BYTES
             || params.exponent_len > BIG_MOD_EXP_MAX_BYTES
@@ -2517,12 +2399,8 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
         // Only the exponent (and the lengths in `params`) is needed to compute
         // the operation cost, so translate it and charge before translating the
         // base and modulus.
-        let exponent = translate_slice::<u8>(
-            memory_mapping,
-            params.exponent,
-            params.exponent_len,
-            check_aligned,
-        )?;
+        let exponent =
+            translate_slice::<u8>(memory_mapping, params.exponent, params.exponent_len, abi)?;
         let Some(cost) = execution_cost.big_mod_exp_operation_cost(
             params.base_len,
             params.modulus_len,
@@ -2535,14 +2413,9 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
         };
         invoke_context.consume_checked(cost)?;
 
-        let base =
-            translate_slice::<u8>(memory_mapping, params.base, params.base_len, check_aligned)?;
-        let modulus = translate_slice::<u8>(
-            memory_mapping,
-            params.modulus,
-            params.modulus_len,
-            check_aligned,
-        )?;
+        let base = translate_slice::<u8>(memory_mapping, params.base, params.base_len, abi)?;
+        let modulus =
+            translate_slice::<u8>(memory_mapping, params.modulus, params.modulus_len, abi)?;
 
         let Some(value) = big_mod_exp(base, exponent, modulus) else {
             return Err(SyscallError::InvalidAttribute.into());
@@ -2550,7 +2423,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallBigModExp {
 
         translate_mut!(
             invoke_context,
-            check_aligned,
+            abi,
             let result_ref_mut: (&mut [MaybeUninit<u8>]) = map(result_addr, params.modulus_len)?;
         );
         result_ref_mut.write_copy_of_slice(value.as_slice());
@@ -2593,22 +2466,21 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
         };
         invoke_context.consume_checked(cost.to_owned())?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         {
             // Just a check that this will map later for error compatibility with old code.
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let _result: (&mut [MaybeUninit<u8>]) =
                     map(result_addr, poseidon::HASH_BYTES as u64)?;
             );
         }
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let inputs =
-            translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, check_aligned)?;
+        let inputs = translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, abi)?;
         let inputs = inputs
             .iter()
-            .map(|input| translate_vm_slice(input, memory_mapping, check_aligned))
+            .map(|input| translate_vm_slice(input, memory_mapping, abi))
             .collect::<Result<Vec<_>, Error>>()?;
 
         let result = poseidon::hashv(parameters, endianness, inputs.as_slice());
@@ -2619,7 +2491,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallPoseidon {
 
         translate_mut!(
             invoke_context,
-            check_aligned,
+            abi,
             let result: (&mut [MaybeUninit<u8>]) = map(result_addr, poseidon::HASH_BYTES as u64)?;
         );
         result.write_copy_of_slice(&hash.to_bytes());
@@ -2712,17 +2584,17 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
 
         invoke_context.consume_checked(cost)?;
 
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         {
             // Just a check that this will map later for error compatibility with old code.
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let _result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
             );
         }
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-        let input = translate_slice::<u8>(memory_mapping, input_addr, input_size, check_aligned)?;
+        let input = translate_slice::<u8>(memory_mapping, input_addr, input_size, abi)?;
 
         match op {
             ALT_BN128_G1_COMPRESS_BE => {
@@ -2731,7 +2603,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2742,7 +2614,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2753,7 +2625,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2764,7 +2636,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2775,7 +2647,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2786,7 +2658,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2797,7 +2669,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2808,7 +2680,7 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallAltBn128Compres
                 };
                 translate_mut!(
                     invoke_context,
-                    check_aligned,
+                    abi,
                     let result: (&mut [MaybeUninit<u8>]) = map(result_addr, output as u64)?;
                 );
                 result.write_copy_of_slice(&result_point);
@@ -2851,13 +2723,13 @@ impl<H: HasherImpl> BuiltinFunctionDefinition<InvokeContext<'_, '_>> for Syscall
         }
 
         invoke_context.consume_checked(hash_base_cost)?;
-        let check_aligned = invoke_context.get_check_aligned();
+        let abi = invoke_context.abi();
         let mem_op_base_cost = compute_cost.mem_op_base_cost;
         {
             // Just a check that this maps correctly for error compatibility with old code.
             translate_mut!(
                 invoke_context,
-                check_aligned,
+                abi,
                 let _result: (&mut [MaybeUninit<u8>]) =
                     map(result_addr, std::mem::size_of::<H::Output>() as u64)?;
             );
@@ -2865,11 +2737,10 @@ impl<H: HasherImpl> BuiltinFunctionDefinition<InvokeContext<'_, '_>> for Syscall
         let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
         let mut hasher = H::create_hasher();
         if vals_len > 0 {
-            let vals =
-                translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, check_aligned)?;
+            let vals = translate_slice::<VmSlice<u8>>(memory_mapping, vals_addr, vals_len, abi)?;
 
             for val in vals.iter() {
-                let bytes = translate_vm_slice(val, memory_mapping, check_aligned)?;
+                let bytes = translate_vm_slice(val, memory_mapping, abi)?;
                 let cost = mem_op_base_cost
                     .max(hash_byte_cost.saturating_mul(
                         val.len().checked_div(2).expect("div by non-zero literal"),
@@ -2883,7 +2754,7 @@ impl<H: HasherImpl> BuiltinFunctionDefinition<InvokeContext<'_, '_>> for Syscall
         }
         translate_mut!(
             invoke_context,
-            check_aligned,
+            abi,
             let result: (&mut [MaybeUninit<u8>]) =
                 map(result_addr, std::mem::size_of::<H::Output>() as u64)?;
         );
@@ -2952,9 +2823,9 @@ impl BuiltinFunctionDefinition<InvokeContext<'_, '_>> for SyscallGetEpochStake {
             //   stake delegated to the vote account at the provided address.
             //   If the provided vote address corresponds to an account that is not a vote
             //   account or does not exist, the syscall will return `0` for active stake.
-            let check_aligned = invoke_context.get_check_aligned();
+            let abi = invoke_context.abi();
             let memory_mapping = invoke_context.memory_contexts.memory_mapping()?;
-            let vote_address = translate_type::<Pubkey>(memory_mapping, var_addr, check_aligned)?;
+            let vote_address = translate_type::<Pubkey>(memory_mapping, var_addr, abi)?;
 
             Ok(invoke_context.get_epoch_stake_for_vote_account(vote_address))
         }
@@ -2980,11 +2851,12 @@ mod tests {
         solana_instruction::Instruction,
         solana_last_restart_slot::LastRestartSlot,
         solana_program::program::check_type_assumptions,
+        solana_program_entrypoint::BPF_ALIGN_OF_U128,
         solana_program_runtime::{
             execution_budget::MAX_HEAP_FRAME_BYTES,
             invoke_context::{BpfAllocator, InvokeContext},
             memory_context::MemoryContext,
-            with_mock_invoke_context, with_mock_invoke_context_with_feature_set,
+            translate_inner, with_mock_invoke_context, with_mock_invoke_context_with_feature_set,
         },
         solana_sbpf::{
             aligned_memory::AlignedMemory,
@@ -3043,9 +2915,9 @@ mod tests {
             let transaction_accounts = vec![
                 (
                     $loader_key,
-                    AccountSharedData::new(0, 0, &native_loader::id()),
+                    AccountSharedData::empty(0, &native_loader::id()),
                 ),
-                ($program_key, AccountSharedData::new(0, 0, &$loader_key)),
+                ($program_key, AccountSharedData::empty(0, &$loader_key)),
             ];
             with_mock_invoke_context!($invoke_context, transaction_context, transaction_accounts);
             $invoke_context
@@ -3065,9 +2937,9 @@ mod tests {
             let transaction_accounts = vec![
                 (
                     $loader_key,
-                    AccountSharedData::new(0, 0, &native_loader::id()),
+                    AccountSharedData::empty(0, &native_loader::id()),
                 ),
-                ($program_key, AccountSharedData::new(0, 0, &$loader_key)),
+                ($program_key, AccountSharedData::empty(0, &$loader_key)),
             ];
             with_mock_invoke_context_with_feature_set!(
                 $invoke_context,
@@ -3160,7 +3032,7 @@ mod tests {
             .unwrap()
         };
         let translated_pubkey =
-            translate_type::<Pubkey>(&memory_mapping, 0x100000000, true).unwrap();
+            translate_type::<Pubkey>(&memory_mapping, 0x100000000, ABI::V1).unwrap();
         assert_eq!(pubkey, *translated_pubkey);
 
         // Instruction
@@ -3174,7 +3046,7 @@ mod tests {
         let memory_mapping =
             unsafe { MemoryMapping::new(vec![memory_region], &config, SBPFVersion::V3).unwrap() };
         let translated_instruction =
-            translate_type::<StableInstruction>(&memory_mapping, 0x100000000, true).unwrap();
+            translate_type::<StableInstruction>(&memory_mapping, 0x100000000, ABI::V1).unwrap();
         assert_eq!(instruction, *translated_instruction);
 
         let memory_mapping = unsafe {
@@ -3183,7 +3055,7 @@ mod tests {
             let memory_region = MemoryRegion::new(instruction_byte, 0x100000000);
             MemoryMapping::new(vec![memory_region], &config, SBPFVersion::V3).unwrap()
         };
-        assert!(translate_type::<Instruction>(&memory_mapping, 0x100000000, true).is_err());
+        assert!(translate_type::<Instruction>(&memory_mapping, 0x100000000, ABI::V1).is_err());
     }
 
     #[test]
@@ -3203,7 +3075,7 @@ mod tests {
             .unwrap()
         };
         let translated_data =
-            translate_slice::<u8>(&memory_mapping, data.as_ptr() as u64, 0, true).unwrap();
+            translate_slice::<u8>(&memory_mapping, data.as_ptr() as u64, 0, ABI::V1).unwrap();
         assert_eq!(data, translated_data);
         assert_eq!(0, translated_data.len());
 
@@ -3218,16 +3090,18 @@ mod tests {
             .unwrap()
         };
         let translated_data =
-            translate_slice::<u8>(&memory_mapping, 0x100000000, data.len() as u64, true).unwrap();
+            translate_slice::<u8>(&memory_mapping, 0x100000000, data.len() as u64, ABI::V1)
+                .unwrap();
         assert_eq!(data, translated_data);
         *data.first_mut().unwrap() = 10;
         assert_eq!(data, translated_data);
         assert!(
-            translate_slice::<u8>(&memory_mapping, data.as_ptr() as u64, u64::MAX, true).is_err()
+            translate_slice::<u8>(&memory_mapping, data.as_ptr() as u64, u64::MAX, ABI::V1)
+                .is_err()
         );
 
         assert!(
-            translate_slice::<u8>(&memory_mapping, 0x100000000 - 1, data.len() as u64, true,)
+            translate_slice::<u8>(&memory_mapping, 0x100000000 - 1, data.len() as u64, ABI::V1,)
                 .is_err()
         );
 
@@ -3242,11 +3116,12 @@ mod tests {
             .unwrap()
         };
         let translated_data =
-            translate_slice::<u64>(&memory_mapping, 0x100000000, data.len() as u64, true).unwrap();
+            translate_slice::<u64>(&memory_mapping, 0x100000000, data.len() as u64, ABI::V1)
+                .unwrap();
         assert_eq!(data, translated_data);
         *data.first_mut().unwrap() = 10;
         assert_eq!(data, translated_data);
-        assert!(translate_slice::<u64>(&memory_mapping, 0x100000000, u64::MAX, true).is_err());
+        assert!(translate_slice::<u64>(&memory_mapping, 0x100000000, u64::MAX, ABI::V1).is_err());
 
         // Pubkeys
         let mut data = vec![solana_pubkey::new_rand(); 5];
@@ -3265,7 +3140,7 @@ mod tests {
             .unwrap()
         };
         let translated_data =
-            translate_slice::<Pubkey>(&memory_mapping, 0x100000000, data.len() as u64, true)
+            translate_slice::<Pubkey>(&memory_mapping, 0x100000000, data.len() as u64, ABI::V1)
                 .unwrap();
         assert_eq!(data, translated_data);
         *data.first_mut().unwrap() = solana_pubkey::new_rand(); // Both should point to same place
@@ -3293,7 +3168,7 @@ mod tests {
                 &memory_mapping,
                 0x100000000,
                 string.len() as u64,
-                true,
+                ABI::V1,
                 &mut |string: &str| {
                     assert_eq!(string, "Gaggablaghblagh!");
                     Ok(42)
@@ -3513,7 +3388,10 @@ mod tests {
 
     macro_rules! setup_alloc_test {
         ($invoke_context:ident, $heap:ident) => {
-            prepare_mockup!($invoke_context, program_id, bpf_loader::id());
+            setup_alloc_test!($invoke_context, $heap, bpf_loader::id());
+        };
+        ($invoke_context:ident, $heap:ident, $loader_key:expr) => {
+            prepare_mockup!($invoke_context, program_id, $loader_key);
             let config = Config {
                 aligned_memory_mapping: false,
                 ..Config::default()
@@ -3617,7 +3495,7 @@ mod tests {
     #[test]
     fn test_syscall_sha256() {
         let config = Config::default();
-        prepare_mockup!(invoke_context, program_id, bpf_loader_deprecated::id());
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
 
         let bytes1 = "Gaggablaghblagh!";
         let bytes2 = "flurbos";
@@ -3701,6 +3579,289 @@ mod tests {
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
         );
+    }
+
+    #[test]
+    fn test_syscall_secp256k1_recover() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let expected_pubkey: [u8; SECP256K1_PUBLIC_KEY_LENGTH] = [
+            0x42, 0xcd, 0x27, 0xe4, 0x0f, 0xdf, 0x7c, 0x97, 0x0a, 0xa2, 0xca, 0x0b, 0x88, 0x5b,
+            0x96, 0x0f, 0x8b, 0x62, 0x8a, 0x41, 0xa1, 0x81, 0xe7, 0xe6, 0x8e, 0x03, 0xea, 0x0b,
+            0x84, 0x20, 0x58, 0x9b, 0x32, 0x06, 0xbd, 0x66, 0x2f, 0x75, 0x65, 0xd6, 0x9d, 0xbd,
+            0x1d, 0x34, 0x29, 0x6a, 0xd9, 0x35, 0x38, 0xed, 0x86, 0x9e, 0x99, 0x20, 0x43, 0xc3,
+            0xeb, 0xad, 0x65, 0x50, 0xa0, 0x11, 0x6e, 0x5d,
+        ];
+        let hash: [u8; HASH_BYTES] = [
+            0xde, 0xa5, 0x66, 0xb6, 0x94, 0x3b, 0xe0, 0xe9, 0x62, 0x53, 0xc2, 0x21, 0x5b, 0x1b,
+            0xac, 0x69, 0xe7, 0xa8, 0x1e, 0xdb, 0x41, 0xc5, 0x02, 0x8b, 0x4f, 0x5c, 0x45, 0xc5,
+            0x3b, 0x49, 0x54, 0xd0,
+        ];
+        let signature: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x97, 0xa4, 0xee, 0x31, 0xfe, 0x82, 0x65, 0x72, 0x9f, 0x4a, 0xa6, 0x7d, 0x24, 0xd4,
+            0xa7, 0x27, 0xf8, 0xc3, 0x15, 0xa4, 0xc8, 0xf9, 0x80, 0xeb, 0x4c, 0x4d, 0x4a, 0xfa,
+            0x6e, 0xc9, 0x42, 0x41, 0x5d, 0x10, 0xd9, 0xc2, 0x8a, 0x90, 0xe9, 0x92, 0x9c, 0x52,
+            0x4b, 0x2c, 0xfb, 0x65, 0xdf, 0xbc, 0xf6, 0x8c, 0xfd, 0x68, 0xdb, 0x17, 0xf9, 0x5d,
+            0x23, 0x5f, 0x96, 0xd8, 0xf0, 0x72, 0x01, 0x2d,
+        ];
+
+        let hash_va = 0x100000000;
+        let signature_va = 0x200000000;
+        let result_va = 0x300000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(&raw const hash, hash_va),
+                    MemoryRegion::new(&raw const signature, signature_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(2 * cost);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            1,
+            signature_va,
+            result_va,
+            0,
+        );
+
+        assert_eq!(0, result.unwrap());
+        assert_eq!(recovered_pubkey, expected_pubkey);
+    }
+
+    #[test]
+    fn test_syscall_secp256k1_recover_allows_malleable_signatures() {
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+
+        let message_hash = {
+            let mut hasher = keccak::Hasher::default();
+            hasher.hash(b"hello world");
+            hasher.result()
+        };
+        let expected_pubkey: [u8; SECP256K1_PUBLIC_KEY_LENGTH] = [
+            0x9B, 0xEE, 0x7C, 0x18, 0x34, 0xE0, 0x18, 0x21, 0x7B, 0x40, 0x14, 0x9B, 0x84, 0x2E,
+            0xFA, 0x80, 0x96, 0x00, 0x1A, 0x9B, 0x17, 0x88, 0x01, 0x80, 0xA8, 0x46, 0x99, 0x09,
+            0xE9, 0xC4, 0x73, 0x6E, 0x39, 0x0B, 0x94, 0x00, 0x97, 0x68, 0xC2, 0x28, 0xB5, 0x55,
+            0xD3, 0x0C, 0x0C, 0x42, 0x43, 0xC1, 0xEE, 0xA5, 0x0D, 0xC0, 0x48, 0x62, 0xD3, 0xAE,
+            0xB0, 0x3D, 0xA2, 0x20, 0xAC, 0x11, 0x85, 0xEE,
+        ];
+        let signature_bytes: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F,
+            0xFC, 0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A,
+            0xB0, 0x69, 0xBB, 0xDE, 0x2F, 0x90, 0x12, 0x93, 0xD7, 0x3F, 0xA0, 0x29, 0x0C, 0x46,
+            0x4B, 0x97, 0xC5, 0x00, 0xAD, 0xEA, 0x6A, 0x64, 0x4D, 0xC3, 0x8D, 0x25, 0x24, 0xEF,
+            0x97, 0x6D, 0xC6, 0xD7, 0x1D, 0x9F, 0x5A, 0x26,
+        ];
+
+        // The same signature with `s` negated (`n - s`, a high-S signature),
+        // which recovers the same public key with the flipped recovery id.
+        let alt_signature_bytes: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x93, 0x92, 0xC4, 0x6C, 0x42, 0xF6, 0x31, 0x73, 0x81, 0xD4, 0xB2, 0x44, 0xE9, 0x2F,
+            0xFC, 0xE3, 0xF4, 0x57, 0xDD, 0x50, 0xB3, 0xA5, 0x20, 0x26, 0x3B, 0xE7, 0xEF, 0x8A,
+            0xB0, 0x69, 0xBB, 0xDE, 0xD0, 0x6F, 0xED, 0x6C, 0x28, 0xC0, 0x5F, 0xD6, 0xF3, 0xB9,
+            0xB4, 0x68, 0x3A, 0xFF, 0x52, 0x14, 0x50, 0x4A, 0x8F, 0x23, 0x22, 0x23, 0x7B, 0x4C,
+            0x28, 0x64, 0x97, 0xB5, 0xB2, 0x96, 0xE7, 0x1B,
+        ];
+        let alt_recovery_id: u8 = 1;
+
+        let hash_va = 0x100000000;
+        let signature_va = 0x200000000;
+        let alt_signature_va = 0x300000000;
+        let result_va = 0x400000000;
+        let alt_result_va = 0x500000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let mut alt_recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(bytes_of_slice(message_hash.as_ref()), hash_va),
+                    MemoryRegion::new(&raw const signature_bytes, signature_va),
+                    MemoryRegion::new(&raw const alt_signature_bytes, alt_signature_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut alt_recovered_pubkey), alt_result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(3 * cost);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            0,
+            signature_va,
+            result_va,
+            0,
+        );
+        assert_eq!(0, result.unwrap());
+        assert_eq!(recovered_pubkey, expected_pubkey);
+
+        let result = SyscallSecp256k1Recover::rust(
+            &mut invoke_context,
+            hash_va,
+            alt_recovery_id.into(),
+            alt_signature_va,
+            alt_result_va,
+            0,
+        );
+        assert_eq!(0, result.unwrap());
+        assert_eq!(alt_recovered_pubkey, expected_pubkey);
+    }
+
+    // Known answers from the `libsecp256k1` backend the syscall used before
+    // switching to `k256`: successful recovery with every recovery id
+    // (including the x-reduced ids 2 and 3), the error codes for invalid
+    // recovery ids and signatures, and that a bad recovery id is reported
+    // before a bad signature.
+    #[test]
+    fn test_syscall_secp256k1_recover_known_answers() {
+        const ORDER: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        const HASH: [u8; HASH_BYTES] = [
+            0xce, 0x1a, 0x06, 0x90, 0x25, 0x3f, 0xd3, 0xc0, 0xc4, 0x24, 0x5b, 0x97, 0x32, 0x08,
+            0x97, 0x51, 0x9d, 0xbf, 0x88, 0x27, 0x50, 0xd7, 0x71, 0x74, 0x7e, 0x39, 0x47, 0xf4,
+            0x26, 0xf0, 0xf6, 0x68,
+        ];
+        // `r` is small enough that `r + n` is below the field modulus, and `s`
+        // is high, so all four recovery ids recover a public key.
+        const SIGNATURE: [u8; SECP256K1_SIGNATURE_LENGTH] = [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x91, 0x8b, 0x27, 0x2d, 0xdb, 0xa4, 0x1b, 0x04, 0xe2, 0x77, 0x06, 0x34,
+            0x65, 0x3b, 0x7e, 0x33, 0xf4, 0x87, 0x5a, 0x0c, 0x5a, 0x25, 0xd4, 0x86, 0xc7, 0x58,
+            0x41, 0xf5, 0xb1, 0xb2, 0x33, 0x77, 0xd9, 0xee, 0x6c, 0x23, 0xea, 0xe6, 0x6f, 0xf4,
+            0xc2, 0x2b, 0x02, 0x58, 0x9d, 0x33, 0xa6, 0xc0,
+        ];
+        // The public keys recovered with recovery ids 0 through 3.
+        const PUBKEYS: [[u8; SECP256K1_PUBLIC_KEY_LENGTH]; 4] = [
+            [
+                0x0c, 0xdf, 0xd2, 0x27, 0xa7, 0xca, 0x1d, 0xfd, 0x9f, 0x9d, 0xc1, 0x5e, 0xb2, 0x19,
+                0x57, 0x55, 0x81, 0x31, 0x3e, 0x08, 0x9e, 0x08, 0x83, 0xb2, 0xcc, 0x54, 0xd8, 0x39,
+                0x26, 0xf8, 0xc8, 0xe9, 0xd4, 0xc0, 0x5f, 0x0b, 0x1f, 0x05, 0x04, 0xae, 0x2c, 0xc4,
+                0x8d, 0x4b, 0x78, 0x2f, 0x21, 0x9a, 0xf1, 0x0a, 0x70, 0x9f, 0xd3, 0x3c, 0xc6, 0x0f,
+                0xca, 0xd4, 0x8f, 0x91, 0xe0, 0xc7, 0x3d, 0xef,
+            ],
+            [
+                0x5f, 0x0c, 0x4d, 0x58, 0xe2, 0xf5, 0xc1, 0xdf, 0xa8, 0x15, 0x75, 0x75, 0xbb, 0xe5,
+                0x30, 0xa5, 0xb9, 0x28, 0xf1, 0x1b, 0xc9, 0x52, 0x6b, 0xf2, 0xaa, 0x7d, 0x18, 0x14,
+                0x83, 0xec, 0x43, 0xae, 0x1e, 0x17, 0x16, 0x0c, 0x97, 0x23, 0x8b, 0x4c, 0xd2, 0xe9,
+                0xb7, 0xa6, 0x49, 0x61, 0x71, 0x65, 0xce, 0xa1, 0x7e, 0x2f, 0x58, 0x92, 0x45, 0x2d,
+                0xed, 0x61, 0xe8, 0xfc, 0xa5, 0x16, 0x28, 0x91,
+            ],
+            [
+                0xe3, 0x57, 0x1a, 0xd9, 0x07, 0xaf, 0x09, 0x58, 0xc5, 0x75, 0xa1, 0xea, 0x05, 0x04,
+                0x90, 0x05, 0xbf, 0x7c, 0x66, 0xce, 0xea, 0x74, 0x7c, 0x20, 0x88, 0xd3, 0xd6, 0xb0,
+                0x3e, 0x4c, 0xc3, 0x4d, 0x68, 0x32, 0xd1, 0x1a, 0x49, 0xee, 0xb6, 0x36, 0xb8, 0x81,
+                0x0d, 0xfa, 0xd2, 0x21, 0x4d, 0x09, 0xe4, 0x43, 0x51, 0xe2, 0x64, 0x50, 0x2b, 0x69,
+                0x42, 0xe7, 0xc1, 0x6d, 0x45, 0x23, 0x60, 0xc7,
+            ],
+            [
+                0x2d, 0x57, 0xc6, 0x61, 0xb5, 0x2d, 0xc4, 0x28, 0x56, 0x77, 0xee, 0xd5, 0xfe, 0x1c,
+                0x22, 0x9c, 0x77, 0xc4, 0x16, 0x10, 0x16, 0xca, 0x48, 0xa8, 0xec, 0xe0, 0x8d, 0x04,
+                0x70, 0xa4, 0xd8, 0xb4, 0x8f, 0x78, 0xf7, 0x12, 0x58, 0xcf, 0xed, 0x4c, 0xd9, 0xc8,
+                0xb2, 0x7d, 0x2f, 0xee, 0x47, 0x2e, 0xb1, 0x87, 0x1d, 0x94, 0xc1, 0x5b, 0x5e, 0xba,
+                0xa9, 0x5d, 0x60, 0xe0, 0xbf, 0x6a, 0x5a, 0x8e,
+            ],
+        ];
+
+        // The valid signature followed by ones with `r` or `s` set to zero,
+        // the curve order or all ones.
+        let mut signatures = vec![SIGNATURE];
+        for half in [0..32, 32..64] {
+            for value in [[0u8; 32], ORDER, [0xff; 32]] {
+                let mut signature = SIGNATURE;
+                signature[half.clone()].copy_from_slice(&value);
+                signatures.push(signature);
+            }
+        }
+
+        let config = Config::default();
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
+        let hash = HASH;
+        let hash_va = 0x100000000;
+        let signatures_va = 0x200000000;
+        let result_va = 0x300000000;
+        let mut recovered_pubkey = [0u8; SECP256K1_PUBLIC_KEY_LENGTH];
+        let memory_mapping = unsafe {
+            MemoryMapping::new(
+                vec![
+                    MemoryRegion::new(&raw const hash, hash_va),
+                    MemoryRegion::new(bytes_of_slice(signatures.as_flattened()), signatures_va),
+                    MemoryRegion::new(bytes_of_slice_mut(&mut recovered_pubkey), result_va),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
+            .unwrap()
+        };
+        invoke_context
+            .memory_contexts
+            .mock_set_mapping_abi_v1(memory_mapping);
+        let cost = invoke_context.get_execution_cost().secp256k1_recover_cost;
+        invoke_context.mock_set_remaining(100 * cost);
+
+        let mut recover = |signature_index: usize, recovery_id: u64| {
+            SyscallSecp256k1Recover::rust(
+                &mut invoke_context,
+                hash_va,
+                recovery_id,
+                signatures_va + (signature_index * SECP256K1_SIGNATURE_LENGTH) as u64,
+                result_va,
+                0,
+            )
+            .unwrap()
+        };
+
+        for (recovery_id, expected_pubkey) in PUBKEYS.iter().enumerate() {
+            assert_eq!(recover(0, recovery_id as u64), SUCCESS);
+            assert_eq!(&recovered_pubkey, expected_pubkey);
+        }
+
+        let invalid_recovery_id = u64::from(Secp256k1RecoverError::InvalidRecoveryId);
+        let invalid_signature = u64::from(Secp256k1RecoverError::InvalidSignature);
+        for signature_index in 0..signatures.len() {
+            // Recovery ids of 4 and above, including ones that don't fit in a
+            // `u8`, are rejected before the signature is looked at.
+            for recovery_id in [4, 5, 255, 256, u64::MAX] {
+                assert_eq!(
+                    recover(signature_index, recovery_id),
+                    invalid_recovery_id,
+                    "signature {signature_index} recovery id {recovery_id}",
+                );
+            }
+            if signature_index > 0 {
+                for recovery_id in 0..4 {
+                    assert_eq!(
+                        recover(signature_index, recovery_id),
+                        invalid_signature,
+                        "signature {signature_index} recovery id {recovery_id}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -5293,7 +5454,7 @@ mod tests {
             .map(|_| {
                 (
                     Pubkey::new_unique(),
-                    AccountSharedData::new(0, 0, &bpf_loader::id()),
+                    AccountSharedData::empty(0, &bpf_loader::id()),
                 )
             })
             .collect::<Vec<_>>();
@@ -5392,21 +5553,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5444,21 +5605,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5513,7 +5674,7 @@ mod tests {
             .map(|_| {
                 (
                     Pubkey::new_unique(),
-                    AccountSharedData::new(0, 0, &bpf_loader::id()),
+                    AccountSharedData::empty(0, &bpf_loader::id()),
                 )
             })
             .collect::<Vec<_>>();
@@ -5700,21 +5861,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5778,21 +5939,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5830,21 +5991,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5905,21 +6066,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -5994,21 +6155,21 @@ mod tests {
             let program_id = translate_type::<Pubkey>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(PROGRAM_ID_OFFSET as u64),
-                true,
+                ABI::V1,
             )
             .unwrap();
             let data = translate_slice::<u8>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(DATA_OFFSET as u64),
                 processed_sibling_instruction.data_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let accounts = translate_slice::<AccountMeta>(
                 memory_mapping,
                 VM_BASE_ADDRESS.saturating_add(ACCOUNTS_OFFSET as u64),
                 processed_sibling_instruction.accounts_len,
-                true,
+                ABI::V1,
             )
             .unwrap();
             let transaction_context = &invoke_context.transaction_context;
@@ -6475,7 +6636,6 @@ mod tests {
         invoke_context.environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
             &MockCallback {},
             &feature_set,
             &program_runtime_environments,
@@ -6537,7 +6697,6 @@ mod tests {
         invoke_context.environment_config = EnvironmentConfig::new(
             Hash::default(),
             0,
-            false,
             &MockCallback {},
             &feature_set,
             &program_runtime_environments,
@@ -9038,7 +9197,7 @@ mod tests {
     #[test]
     fn test_syscall_sha512() {
         let config = Config::default();
-        prepare_mockup!(invoke_context, program_id, bpf_loader_deprecated::id());
+        prepare_mockup!(invoke_context, program_id, bpf_loader::id());
 
         let bytes1 = "Gaggablaghblagh!";
         let bytes2 = "flurbos";
@@ -9121,6 +9280,47 @@ mod tests {
         assert_matches!(
             result,
             Result::Err(error) if error.downcast_ref::<InstructionError>().unwrap() == &InstructionError::ComputationalBudgetExceeded
+        );
+    }
+
+    #[test_case(bpf_loader_deprecated::id(), 1; "abi_v0")]
+    #[test_case(bpf_loader::id(), BPF_ALIGN_OF_U128 as u64; "abi_v1")]
+    fn test_syscall_sol_alloc_free_alignment(loader_key: Pubkey, alignment: u64) {
+        setup_alloc_test!(invoke_context, heap, loader_key);
+
+        let first = SyscallAllocFree::rust(&mut invoke_context, 1, 0, 0, 0, 0).unwrap();
+        let second = SyscallAllocFree::rust(&mut invoke_context, 1, 0, 0, 0, 0).unwrap();
+        assert_eq!(second - first, alignment);
+    }
+
+    #[test_case(bpf_loader_deprecated::id(), true; "abi_v0")]
+    #[test_case(bpf_loader::id(), false; "abi_v1")]
+    fn test_syscall_invoke_signed_v2_requires_abi_v1(loader_key: Pubkey, is_rejected: bool) {
+        setup_alloc_test!(invoke_context, heap, loader_key);
+
+        let error = SyscallInvokeSignedV2::rust(&mut invoke_context, 0, 0, 0, 0, 0).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<MemoryTranslationError>()
+                == Some(&MemoryTranslationError::UnalignedPointer),
+            is_rejected,
+        );
+    }
+
+    #[test_case(bpf_loader_deprecated::id(), true; "abi_v0")]
+    #[test_case(bpf_loader::id(), false; "abi_v1")]
+    fn test_syscall_get_sysvar_requires_abi_v1(loader_key: Pubkey, is_rejected: bool) {
+        setup_alloc_test!(invoke_context, heap, loader_key);
+
+        let result = SyscallGetSysvar::rust(&mut invoke_context, 0, 0, 0, 0, 0);
+        assert_eq!(
+            matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.downcast_ref::<SyscallError>()),
+                Some(SyscallError::UnalignedPointer)
+            ),
+            is_rejected,
         );
     }
 }

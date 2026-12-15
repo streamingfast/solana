@@ -1,8 +1,5 @@
 use {
-    crate::{
-        cli::{DefaultArgs, thread_args::NumThreadConfig},
-        commands::FromClapArgMatches,
-    },
+    crate::cli::{DefaultArgs, thread_args::NumThreadConfig},
     bytesize::ByteSize,
     clap::{Arg, ArgMatches, value_t, values_t},
     log::warn,
@@ -10,9 +7,8 @@ use {
         accounts_db::{AccountShrinkThreshold, AccountsDbConfig},
         accounts_file::AccountsFileProvider,
         accounts_index::{
-            AccountSecondaryIndexes, AccountsIndexConfig, DEFAULT_NUM_ENTRIES_OVERHEAD,
-            DEFAULT_NUM_ENTRIES_TO_EVICT, IndexLimit, IndexLimitThreshold,
-            MINIMAL_THRESHOLD_NUM_BYTES, ScanFilter,
+            AccountsIndexConfig, DEFAULT_NUM_ENTRIES_OVERHEAD, DEFAULT_NUM_ENTRIES_TO_EVICT,
+            IndexLimit, IndexLimitThreshold, MINIMAL_THRESHOLD_NUM_BYTES, ScanFilter,
         },
         partitioned_rewards::PartitionedEpochRewardsConfig,
     },
@@ -33,8 +29,6 @@ pub(crate) fn new_config(
     num_threads: &NumThreadConfig,
     use_direct_io: bool,
 ) -> Result<AccountsDbConfig, Box<dyn Error>> {
-    let account_indexes = AccountSecondaryIndexes::from_clap_arg_match(matches)?;
-
     let accounts_shrink_optimize_total_space =
         value_t!(matches, "accounts_shrink_optimize_total_space", bool)?;
 
@@ -77,13 +71,6 @@ pub(crate) fn new_config(
         }
     };
 
-    // Note: need to still handle --enable-accounts-disk-index until it is removed
-    let cli_index_limit = if matches.is_present("enable_accounts_disk_index") {
-        CliIndexLimit::Threshold(MINIMAL_THRESHOLD_NUM_BYTES)
-    } else {
-        cli_index_limit
-    };
-
     let index_limit = match cli_index_limit {
         CliIndexLimit::Unlimited => IndexLimit::InMemOnly,
         CliIndexLimit::Threshold(num_bytes) => IndexLimit::Threshold(IndexLimitThreshold {
@@ -122,8 +109,6 @@ pub(crate) fn new_config(
         accounts_index_config.drives = Some(accounts_index_paths);
     }
 
-    const MB: usize = 1_024 * 1_024;
-
     let read_cache_limit_bytes = if let Some(limits) =
         values_of::<ByteSize>(matches, "accounts_db_read_cache_limit")
     {
@@ -149,12 +134,6 @@ pub(crate) fn new_config(
 
     let write_cache_limit_bytes =
         value_of::<ByteSize>(matches, "accounts_db_write_cache_limit").map(|limit| limit.0);
-    // --accounts-db-cache-limit-mb was deprecated in v4.2.0
-    let write_cache_limit_mb = value_t!(matches, "accounts_db_cache_limit_mb", u64)
-        .ok()
-        .map(|mb| mb * MB as u64);
-    // clap will enforce only one cli arg is provided, so pick whichever is Some
-    let write_cache_limit_bytes = write_cache_limit_bytes.or(write_cache_limit_mb);
 
     let scan_filter_for_shrinking = matches
         .value_of("accounts_db_scan_filter_for_shrinking")
@@ -173,7 +152,7 @@ pub(crate) fn new_config(
         .value_of("accounts_db_account_storage_file_format")
         .map(|format| match format {
             "append-vec" => AccountsFileProvider::AppendVec,
-            "split-experimental" => AccountsFileProvider::Split,
+            "split" => AccountsFileProvider::Split,
             _ => {
                 // clap will enforce one of the above values is given
                 unreachable!("invalid value given to accounts_db_account_storage_file_format")
@@ -183,7 +162,6 @@ pub(crate) fn new_config(
 
     Ok(AccountsDbConfig {
         index: Some(accounts_index_config),
-        account_indexes: Some(account_indexes),
         bank_hash_details_dir: ledger_path.to_path_buf(),
         shrink_ratio,
         read_cache_limit_bytes,
@@ -235,8 +213,8 @@ pub(crate) fn args(default_args: &DefaultArgs) -> Vec<Arg<'_, '_>> {
         Arg::with_name("accounts_db_account_storage_file_format")
             .long("accounts-db-account-storage-file-format")
             .takes_value(true)
-            .possible_values(&["append-vec", "split-experimental"])
-            .default_value("append-vec")
+            .possible_values(&["append-vec", "split"])
+            .default_value("split")
             .help("Selects the account storage file format")
             .hidden(hidden_unless_forced()),
         Arg::with_name("accounts_db_ancient_append_vecs")
@@ -413,13 +391,6 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
-            index_limit(&["--enable-accounts-disk-index"]),
-            IndexLimit::Threshold(IndexLimitThreshold {
-                num_bytes: MINIMAL_THRESHOLD_NUM_BYTES,
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -438,10 +409,6 @@ mod tests {
         assert_eq!(
             write_cache_limit_bytes(&["--accounts-db-write-cache-limit", "1KiB"]),
             Some(1024)
-        );
-        assert_eq!(
-            write_cache_limit_bytes(&["--accounts-db-cache-limit-mb", "2"]),
-            Some(2 * 1024 * 1024)
         );
     }
 

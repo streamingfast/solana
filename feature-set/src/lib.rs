@@ -47,7 +47,6 @@ pub struct FeatureSnapshot {
     pub alpenglow_fast_leader_handover: bool,
     pub disable_zk_elgamal_proof_program: bool,
     pub reenable_zk_elgamal_proof_program: bool,
-    pub raise_block_limits_to_100m: bool,
     pub raise_cpi_nesting_limit_to_8: bool,
     pub provide_instruction_data_offset_in_vm_r2: bool,
     pub create_account_allow_prefund: bool,
@@ -58,7 +57,6 @@ pub struct FeatureSnapshot {
     pub bls_pubkey_management_in_vote_account: bool,
     pub relax_programdata_account_check_migration: bool,
     pub enable_alt_bn128_g2_syscalls: bool,
-    pub custom_commission_collector: bool,
     pub set_lamports_per_byte_to_6333: bool,
     pub set_lamports_per_byte_to_5080: bool,
     pub set_lamports_per_byte_to_2575: bool,
@@ -67,7 +65,6 @@ pub struct FeatureSnapshot {
     pub vote_account_initialize_v2: bool,
     pub direct_account_pointers_in_program_input: bool,
     pub enable_sha512_syscall: bool,
-    pub relax_post_exec_min_balance_check: bool,
     pub relax_fee_payer_constraint: bool,
     pub remove_inactive_stakes: bool,
     pub loader_v3_set_program_data_to_elf_length: bool,
@@ -81,9 +78,14 @@ pub struct FeatureSnapshot {
     pub loader_v3_remove_extend_program: bool,
     pub remove_runtime_float_ops: bool,
     pub replace_ata_with_p_ata: bool,
-    pub increase_tx_v1_account_lock_limit: bool,
+    pub increase_tx_v1_account_lock_limit_96: bool,
     pub invoke_signed_v2: bool,
-    pub loaderv3_programdata_size_floor: bool,
+    pub raise_block_limit_200ms_60m: bool,
+    pub raise_block_limit_200ms_70m: bool,
+    pub raise_block_limit_200ms_80m: bool,
+    pub raise_block_limit_200ms_90m: bool,
+    pub raise_block_limit_200ms_100m: bool,
+    pub increase_tx_v1_account_lock_limit_128: bool,
 }
 
 impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
@@ -140,7 +142,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             alpenglow_fast_leader_handover: is_active(&alpenglow_fast_leader_handover::ID),
             disable_zk_elgamal_proof_program: is_active(&disable_zk_elgamal_proof_program::ID),
             reenable_zk_elgamal_proof_program: is_active(&reenable_zk_elgamal_proof_program::ID),
-            raise_block_limits_to_100m: is_active(&raise_block_limits_to_100m::ID),
             raise_cpi_nesting_limit_to_8: is_active(&raise_cpi_nesting_limit_to_8::ID),
             provide_instruction_data_offset_in_vm_r2: is_active(
                 &provide_instruction_data_offset_in_vm_r2::ID,
@@ -157,7 +158,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
                 &relax_programdata_account_check_migration::ID,
             ),
             enable_alt_bn128_g2_syscalls: is_active(&enable_alt_bn128_g2_syscalls::ID),
-            custom_commission_collector: is_active(&custom_commission_collector::ID),
             set_lamports_per_byte_to_6333: is_active(&set_lamports_per_byte_to_6333::ID),
             set_lamports_per_byte_to_5080: is_active(&set_lamports_per_byte_to_5080::ID),
             set_lamports_per_byte_to_2575: is_active(&set_lamports_per_byte_to_2575::ID),
@@ -168,7 +168,6 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
                 &direct_account_pointers_in_program_input::ID,
             ),
             enable_sha512_syscall: is_active(&enable_sha512_syscall::ID),
-            relax_post_exec_min_balance_check: is_active(&relax_post_exec_min_balance_check::ID),
             relax_fee_payer_constraint: is_active(&relax_fee_payer_constraint::ID),
             remove_inactive_stakes: is_active(&remove_inactive_stakes::ID),
             loader_v3_set_program_data_to_elf_length: is_active(
@@ -188,9 +187,18 @@ impl From<&AHashMap<Pubkey, u64>> for FeatureSnapshot {
             loader_v3_remove_extend_program: is_active(&loader_v3_remove_extend_program::ID),
             remove_runtime_float_ops: is_active(&remove_runtime_float_ops::ID),
             replace_ata_with_p_ata: is_active(&replace_ata_with_p_ata::ID),
-            increase_tx_v1_account_lock_limit: is_active(&increase_tx_v1_account_lock_limit::ID),
+            increase_tx_v1_account_lock_limit_96: is_active(
+                &increase_tx_v1_account_lock_limit_96::ID,
+            ),
             invoke_signed_v2: is_active(&invoke_signed_v2::ID),
-            loaderv3_programdata_size_floor: is_active(&loaderv3_programdata_size_floor::ID),
+            raise_block_limit_200ms_60m: is_active(&raise_block_limit_200ms_60m::ID),
+            raise_block_limit_200ms_70m: is_active(&raise_block_limit_200ms_70m::ID),
+            raise_block_limit_200ms_80m: is_active(&raise_block_limit_200ms_80m::ID),
+            raise_block_limit_200ms_90m: is_active(&raise_block_limit_200ms_90m::ID),
+            raise_block_limit_200ms_100m: is_active(&raise_block_limit_200ms_100m::ID),
+            increase_tx_v1_account_lock_limit_128: is_active(
+                &increase_tx_v1_account_lock_limit_128::ID,
+            ),
         }
     }
 }
@@ -334,13 +342,11 @@ impl FeatureSet {
             create_account_allow_prefund: snapshot.create_account_allow_prefund,
             bls_pubkey_management_in_vote_account: snapshot.bls_pubkey_management_in_vote_account,
             enable_alt_bn128_g2_syscalls: snapshot.enable_alt_bn128_g2_syscalls,
-            custom_commission_collector: snapshot.custom_commission_collector,
             block_revenue_sharing: snapshot.block_revenue_sharing,
             vote_account_initialize_v2: snapshot.vote_account_initialize_v2,
             direct_account_pointers_in_program_input: snapshot
                 .direct_account_pointers_in_program_input,
             enable_sha512_syscall: snapshot.enable_sha512_syscall,
-            relax_post_exec_min_balance_check: snapshot.relax_post_exec_min_balance_check,
             relax_fee_payer_constraint: snapshot.relax_fee_payer_constraint,
             loader_v3_set_program_data_to_elf_length: snapshot
                 .loader_v3_set_program_data_to_elf_length,
@@ -352,7 +358,76 @@ impl FeatureSet {
             loader_v3_allow_prefunded_programdata: snapshot.loader_v3_allow_prefunded_programdata,
             loader_v3_remove_extend_program: snapshot.loader_v3_remove_extend_program,
             invoke_signed_v2: snapshot.invoke_signed_v2,
-            loaderv3_programdata_size_floor: snapshot.loaderv3_programdata_size_floor,
+        }
+    }
+
+    // WARNING: Lossy conversion
+    #[cfg(feature = "dev-context-only-utils")]
+    pub fn from_runtime_features(runtime_features: &SVMFeatureSet) -> Self {
+        macro_rules! from_fields {
+            ($($field:ident),* $(,)?) => {{
+                // These two share their first 8 bytes, which is how conformance
+                // fixtures identify a feature, so leave both inactive.
+                let SVMFeatureSet {
+                    disable_sbpf_v0_execution: _,
+                    reenable_sbpf_v0_execution: _,
+                    $($field),*
+                } = *runtime_features;
+                let mut feature_set = Self::default();
+                $(
+                    if $field {
+                        feature_set.activate(&$field::id(), 0);
+                    }
+                )*
+                feature_set
+            }};
+        }
+        from_fields! {
+            move_precompile_verification_to_svm,
+            virtual_address_space_adjustments,
+            account_data_direct_mapping,
+            enable_bpf_loader_set_authority_checked_ix,
+            deplete_cu_meter_on_vm_failure,
+            blake3_syscall_enabled,
+            disable_fees_sysvar,
+            enable_alt_bn128_compression_syscall,
+            enable_alt_bn128_syscall,
+            enable_big_mod_exp_syscall,
+            enable_get_epoch_stake_syscall,
+            enable_poseidon_syscall,
+            disable_sbpf_v0_v1_v2_deployment,
+            get_sysvar_syscall_enabled,
+            last_restart_slot_sysvar,
+            remaining_compute_units_syscall_enabled,
+            remove_bpf_loader_incorrect_program_id,
+            move_stake_and_move_lamports_ixs,
+            deprecate_legacy_vote_ixs,
+            simplify_alt_bn128_syscall_error_codes,
+            fix_alt_bn128_multiplication_input_length,
+            formalize_loaded_transaction_data_size,
+            disable_zk_elgamal_proof_program,
+            reenable_zk_elgamal_proof_program,
+            raise_cpi_nesting_limit_to_8,
+            increase_cpi_account_info_limit,
+            poseidon_enforce_padding,
+            fix_alt_bn128_pairing_length_check,
+            alt_bn128_little_endian,
+            create_account_allow_prefund,
+            bls_pubkey_management_in_vote_account,
+            enable_alt_bn128_g2_syscalls,
+            block_revenue_sharing,
+            vote_account_initialize_v2,
+            direct_account_pointers_in_program_input,
+            enable_sha512_syscall,
+            relax_fee_payer_constraint,
+            loader_v3_set_program_data_to_elf_length,
+            early_instruction_trace_overflow_detection,
+            unbound_loader_v3_instruction_data,
+            pass_input_metadata_in_vm_r3_r5,
+            secp256r1_syscall_enabled,
+            loader_v3_allow_prefunded_programdata,
+            loader_v3_remove_extend_program,
+            invoke_signed_v2,
         }
     }
 }
@@ -423,7 +498,7 @@ pub mod system_transfer_zero_check {
 }
 
 pub mod blake3_syscall_enabled {
-    solana_pubkey::declare_id!("6CSztLtGqDRdqDK5j62DyUPoz3w1yQv2VyPhWvdjJaBF");
+    solana_pubkey::declare_id!("HTW2pSyErTj4BV6KBM9NZ9VBUJVxt7sacNWcf76wtzb3");
 }
 
 pub mod dedupe_config_program_signers {
@@ -467,7 +542,7 @@ pub mod stake_merge_with_unmatched_credits_observed {
 }
 
 pub mod zk_token_sdk_enabled {
-    solana_pubkey::declare_id!("3f7zVRmqxhN9Ca76fdt5YiDzpKHoR1o2BzeoD5Wb8Uu9");
+    solana_pubkey::declare_id!("zk1snxsc6Fh3wsGNbbHAJNHiJoYgF29mMnTSusGx5EJ");
 }
 
 pub mod curve25519_syscall_enabled {
@@ -483,7 +558,7 @@ pub mod versioned_tx_message_enabled {
 }
 
 pub mod libsecp256k1_fail_on_bad_count {
-    solana_pubkey::declare_id!("52oCWo3U9di8LdfjYFfGqg3ZvaCMLo8QFWxCA1uzPrfc");
+    solana_pubkey::declare_id!("8aXvSuopd1PUj7UhehfXJRg6619RHp8ZvwTyyJHdUYsj");
 }
 
 pub mod libsecp256k1_fail_on_bad_count2 {
@@ -908,7 +983,7 @@ pub mod update_hashes_per_tick {
 }
 
 pub mod enable_big_mod_exp_syscall {
-    solana_pubkey::declare_id!("AYZjUfsbjAnFmSAypngzFpYkHr6DbNU5WrJC6RXr6uDx");
+    solana_pubkey::declare_id!("expHkkpN92z71GU7EwB7AXCy8Mz4kzDJFpGY1dZV9A7");
 }
 
 pub mod disable_builtin_loader_ownership_chains {
@@ -1016,7 +1091,7 @@ pub mod timely_vote_credits {
 }
 
 pub mod remaining_compute_units_syscall_enabled {
-    solana_pubkey::declare_id!("69bSxfXrYacbC6zCSf4D9iAqtyQsSVC2mRGbFV3q6Pkd");
+    solana_pubkey::declare_id!("5TuppMutoyzhUSfuYdhgzD47F92GL1g89KpCZQKqedxP");
 }
 
 pub mod enable_loader_v4 {
@@ -1104,7 +1179,7 @@ pub mod enable_gossip_duplicate_proof_ingestion {
 }
 
 pub mod chained_merkle_conflict_duplicate_proofs {
-    solana_pubkey::declare_id!("91LeCvGYAknA55ebadzKF8FjkESpwcXzNiDg8oKYogSg");
+    solana_pubkey::declare_id!("chaie9S2zVfuxJKNRGkyTDokLwWxx6kD2ZLsqQHaDD8");
 }
 
 pub mod enable_chained_merkle_shreds {
@@ -1160,7 +1235,7 @@ pub mod zk_elgamal_proof_program_enabled {
 }
 
 pub mod verify_retransmitter_signature {
-    solana_pubkey::declare_id!("CLQ19gqzFSdHougKg3EQ7fRvajXrJWiqMQ4HAwzmDsHB");
+    solana_pubkey::declare_id!("51VCKU5eV6mcTc9q9ArfWELU2CqDoi13hdAjr6fHMdtv");
 }
 
 pub mod move_stake_and_move_lamports_ixs {
@@ -1172,7 +1247,7 @@ pub mod ed25519_precompile_verify_strict {
 }
 
 pub mod vote_only_retransmitter_signed_fec_sets {
-    solana_pubkey::declare_id!("BpyAbnf4QeGuwZ4PWk7GLudMdwPYJdsfDVeJCQyj5gfG");
+    solana_pubkey::declare_id!("RfEcA95xnhuwooVAhUUksEJLZBF7xKCLuqrJoqk4Zph");
 }
 
 pub mod move_precompile_verification_to_svm {
@@ -1184,7 +1259,7 @@ pub mod relax_transaction_loading_constraints {
 }
 
 pub mod deprecate_legacy_vote_ixs {
-    solana_pubkey::declare_id!("56mCtPL5Lfedyzpt1P7MLNNVP1WkYLbKi9wGZKyw8r1b");
+    solana_pubkey::declare_id!("depVvnQ2UysGrhwdiwU42tCadZL8GcBb1i2GYhMopQv");
 }
 
 pub mod disable_sbpf_v0_execution {
@@ -1312,7 +1387,7 @@ pub mod delay_commission_updates {
 }
 
 pub mod raise_cpi_nesting_limit_to_8 {
-    solana_pubkey::declare_id!("5mT3JqdhEGvkwQWJo7ZhdDyBybq4tQ4paVuy88EQbXUG");
+    solana_pubkey::declare_id!("6TkHkRmP7JZy1fdM6fg5uXn76wChQBWGokHBJzrLB3mj");
 }
 
 pub mod enforce_fixed_fec_set {
@@ -1324,7 +1399,7 @@ pub mod enforce_correct_proof_size {
 }
 
 pub mod stricter_shred_validation {
-    solana_pubkey::declare_id!("eQawdFmPYtusoXybbD8yMAh2rK7ZtaFseYYTfeEvzK5");
+    solana_pubkey::declare_id!("s5o4YoA9zUrw9j4v335ncdG5PpznDBsrgM6CvUGrasA");
 }
 
 pub mod provide_instruction_data_offset_in_vm_r2 {
@@ -1431,13 +1506,13 @@ pub mod set_lamports_per_byte_to_2575 {
 }
 
 pub mod set_lamports_per_byte_to_1322 {
-    solana_pubkey::declare_id!("4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6");
+    solana_pubkey::declare_id!("rntD7invRBswCAdKtRsh1G4psKjrPdS3BKqtnA78C7N");
 
     pub const LAMPORTS_PER_BYTE: u64 = 1322;
 }
 
 pub mod set_lamports_per_byte_to_696 {
-    solana_pubkey::declare_id!("4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME");
+    solana_pubkey::declare_id!("rntTjNZ9boq8owDxjGVFHPfWNQPDaKiM5JcjxmDGg47");
 
     pub const LAMPORTS_PER_BYTE: u64 = 696;
 }
@@ -1451,7 +1526,7 @@ pub mod limit_instruction_accounts {
 }
 
 pub mod block_revenue_sharing {
-    solana_pubkey::declare_id!("BSJU9mabq6RAZb9cYsunqts1LfZ4Fp9GDAZxFWwevumX");
+    solana_pubkey::declare_id!("Crbnc267wkJvFhYakqwWWX57sx5bkrftJLekzy6yWKLT");
 }
 
 pub mod vote_account_initialize_v2 {
@@ -1499,7 +1574,7 @@ pub mod define_ltds_fee_only_semantics {
 }
 
 pub mod set_lamports_per_byte_to_6960 {
-    solana_pubkey::declare_id!("FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM");
+    solana_pubkey::declare_id!("rnt8ZQpz2HYhX3DkYBDGjJS1a36mYq69oXka7JrhEdi");
 
     pub const LAMPORTS_PER_BYTE: u64 = 6960;
 }
@@ -1525,15 +1600,15 @@ pub mod upgrade_bpf_stake_program_to_v5_1 {
 }
 
 pub mod alpenglow_fast_leader_handover {
-    solana_pubkey::declare_id!("FExvq8oXh3wk3n4vDzLQUFhYWzbyiyhrKSQDmNfucoBN");
+    solana_pubkey::declare_id!("FLh2kvwNhDNN6kkQrwdDQ4p5FrgdqxnwykgMUryABRwT");
 }
 
 pub mod relax_fee_payer_constraint {
-    solana_pubkey::declare_id!("2nMPTaaS3Y2DJAyfMxzYskvn3r16zduat8gHuDfhbgRf");
+    solana_pubkey::declare_id!("FEEXbxUuKobtrt1qNK5pjtzbPQhsppBTrNNG74xu4mai");
 }
 
 pub mod double_disinflation_rate {
-    solana_pubkey::declare_id!("3jcLEDNBGKmoMcr92WadR7ZWKHqX52im2V7vRrrStz7v");
+    solana_pubkey::declare_id!("ddibiks7RHZR69QXYMCmk4EZNt6WckspTqEEWv6cS38");
     /// Taper (yearly disinflation rate) applied from activation onward.
     pub const TAPER: f64 = 0.30;
 }
@@ -1547,45 +1622,45 @@ pub mod loader_v3_set_program_data_to_elf_length {
 }
 
 pub mod early_instruction_trace_overflow_detection {
-    solana_pubkey::declare_id!("4nQLW3YLbGYpB4q5FHsG7q7HWin2JBJWkPcFdny8woc6");
+    solana_pubkey::declare_id!("HeqqMQXVqavmiJsGTEXgCMydzMEWiiQTAgbs9KVKJVww");
 }
 
 pub mod unbound_loader_v3_instruction_data {
-    solana_pubkey::declare_id!("4HTm1B9tzg93rPyNdTBuaYXGE23zKuLQgaKKXbjYG3rf");
+    solana_pubkey::declare_id!("UPbPFtaUVoKZuMEJsDxLfvCNuKavoVapghnzepr1e26");
 }
 
 pub mod pass_input_metadata_in_vm_r3_r5 {
-    solana_pubkey::declare_id!("3CUTmmop2yyFh4EEib8VPtefzjxmaytx1ZBgG8cNHyYw");
+    solana_pubkey::declare_id!("r3r5hXFhEZLB2VCDXmUysuDZj4oMbtW8JRVUqvQSgqE");
 }
 
 pub mod secp256r1_syscall_enabled {
-    solana_pubkey::declare_id!("9zGxwrbGA4BUxBPYFiwHWqGLG1D5W48SrT9V5PRBqMtv");
+    solana_pubkey::declare_id!("SeRjtX7Abiq5hQYbzdCny266oveDseHZh9tnrs2cdVC");
 }
 
 pub mod single_program_runtime_environment {
-    solana_pubkey::declare_id!("5wHPF2JdpG8rW9JLJmahXRDWs3sf1xu1ckotLMWnWEQ1");
+    solana_pubkey::declare_id!("Hh4mTuC2AVFALH78RjiL8Rih1CcLxXpm4ehXCJNsUei1");
 }
 
 pub mod loader_v3_allow_prefunded_programdata {
-    solana_pubkey::declare_id!("Dv7YVfbXb3FLm5s4nK2KgU1V39D5tCPU8QGLVfn1L599");
+    solana_pubkey::declare_id!("63Zvc4ixE2NQsP1ef9R5AWQyty96BhRp7NiSuejUmXGM");
 }
 
 pub mod core_bpf_hash_validation {
-    solana_pubkey::declare_id!("D7AQ88Bo1vGMrnWubZUe66MGHPdfH6irbSSrcCDrxA8C");
+    solana_pubkey::declare_id!("FCsQnd4V52NESBhVURWYSWBbmLFzgxEZVC2WngzHzp1u");
 }
 
 pub mod loader_v3_remove_extend_program {
-    solana_pubkey::declare_id!("646WmqJeuJ8HTPyt7dZ6nVsYPGm2ZtF7gC6K9WWdFtMY");
+    solana_pubkey::declare_id!("5Ach9H8V5NCNDQg7Md6HnJmVttF3tzHwiWWucnnFd4jz");
 }
 
 pub mod remove_runtime_float_ops {
-    solana_pubkey::declare_id!("CJytyQPpbdLUwqyDHdDYxWK4p8opzVd1mXS1gP5NZgAX");
+    solana_pubkey::declare_id!("7AzqUCKQjoCKhWDDHgEYkTY8iRwWtuuxHogcmx1UJzR8");
 }
 
 pub mod replace_ata_with_p_ata {
     use {solana_hash::Hash, solana_pubkey::Pubkey};
 
-    solana_pubkey::declare_id!("7rRBtF8bufLcKdLQ4ZvGhtkSpxMXGs9EHSMavkkXAAqF");
+    solana_pubkey::declare_id!("pata6uFabFDejC1U7rpmFj9s1FhmiPyWk6D51U1ksx3");
 
     pub const SPL_ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID: Pubkey =
         Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -1601,16 +1676,40 @@ pub mod replace_ata_with_p_ata {
     ]);
 }
 
-pub mod increase_tx_v1_account_lock_limit {
-    solana_pubkey::declare_id!("28mfE1G1NQXsPZCEFSUe2YdX35v3ZVSKvqZBKQfq7HFp");
+pub mod increase_tx_v1_account_lock_limit_96 {
+    solana_pubkey::declare_id!("8ZVMrzG6pPBREHMbHNyrErKJsXA7b1vg9e1iycSooCeY");
 }
 
 pub mod invoke_signed_v2 {
-    solana_pubkey::declare_id!("GzNCNwQRTZdmHuhgfQ7PYFYX57Sd6Y2is1f5JeDDJTeZ");
+    solana_pubkey::declare_id!("inv2LMjJ1j8e5DB36ETnszFcmtYfRZGgk6oJzYr9zK8");
 }
 
 pub mod loaderv3_programdata_size_floor {
     solana_pubkey::declare_id!("8whkDenELnfwYLirBc4Wb4H2Z1z5K7tiykpdxJS7cWg1");
+}
+
+pub mod raise_block_limit_200ms_60m {
+    solana_pubkey::declare_id!("iBRL9Qs3HzfcseQX3qveEVdSeWebqW9AT4UEoiTis1A");
+}
+
+pub mod raise_block_limit_200ms_70m {
+    solana_pubkey::declare_id!("iBRLacTyPUjZT3FbojPK8wVJmnaWzu3SiMktZxk4szT");
+}
+
+pub mod raise_block_limit_200ms_80m {
+    solana_pubkey::declare_id!("iBRLJsQJEcYfkvGkwUQMNGZNq32FmKEJcSgPHRygwtc");
+}
+
+pub mod raise_block_limit_200ms_90m {
+    solana_pubkey::declare_id!("iBRLLdADRxQBWUjSKf2tSStb4H3JDckTNCBtp5ohh4i");
+}
+
+pub mod raise_block_limit_200ms_100m {
+    solana_pubkey::declare_id!("iBRLSB8aewZRgj8UNDerrC5uQfJwC5nrs2MYd5JDXtr");
+}
+
+pub mod increase_tx_v1_account_lock_limit_128 {
+    solana_pubkey::declare_id!("u1288hz6VPRfZtyvENv3Y6vt9pZFVViPMkoouSB5Hkm");
 }
 
 pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::new(|| {
@@ -2748,7 +2847,7 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
             "SIMD-0567: CU-optimized ATA program",
         ),
         (
-            increase_tx_v1_account_lock_limit::id(),
+            increase_tx_v1_account_lock_limit_96::id(),
             "SIMD-0596: Increase transaction v1 account lock limit to 96",
         ),
         (
@@ -2758,6 +2857,30 @@ pub static FEATURE_NAMES: LazyLock<AHashMap<Pubkey, &'static str>> = LazyLock::n
         (
             loaderv3_programdata_size_floor::id(),
             "Apply a minimum loaded data size to loader-v3 ProgramData accounts",
+        ),
+        (
+            raise_block_limit_200ms_60m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 60M CUs",
+        ),
+        (
+            raise_block_limit_200ms_70m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 70M CUs",
+        ),
+        (
+            raise_block_limit_200ms_80m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 80M CUs",
+        ),
+        (
+            raise_block_limit_200ms_90m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 90M CUs",
+        ),
+        (
+            raise_block_limit_200ms_100m::id(),
+            "SIMD-0698: Raise the 200ms block limit to 100M CUs",
+        ),
+        (
+            increase_tx_v1_account_lock_limit_128::id(),
+            "SIMD-0743: Increase transaction v1 account lock limit to 128",
         ),
         /*************** ADD NEW FEATURES HERE ***************/
         /***** ADD NEW FEATURE BOOL TO `FeatureSnapshot` *****/

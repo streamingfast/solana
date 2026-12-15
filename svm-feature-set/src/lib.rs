@@ -35,12 +35,10 @@ pub struct SVMFeatureSet {
     pub create_account_allow_prefund: bool,
     pub bls_pubkey_management_in_vote_account: bool,
     pub enable_alt_bn128_g2_syscalls: bool,
-    pub custom_commission_collector: bool,
     pub block_revenue_sharing: bool,
     pub vote_account_initialize_v2: bool,
     pub direct_account_pointers_in_program_input: bool,
     pub enable_sha512_syscall: bool,
-    pub relax_post_exec_min_balance_check: bool,
     pub relax_fee_payer_constraint: bool,
     pub loader_v3_set_program_data_to_elf_length: bool,
     pub early_instruction_trace_overflow_detection: bool,
@@ -50,7 +48,6 @@ pub struct SVMFeatureSet {
     pub loader_v3_allow_prefunded_programdata: bool,
     pub loader_v3_remove_extend_program: bool,
     pub invoke_signed_v2: bool,
-    pub loaderv3_programdata_size_floor: bool,
 }
 
 impl SVMFeatureSet {
@@ -90,12 +87,10 @@ impl SVMFeatureSet {
             create_account_allow_prefund: true,
             bls_pubkey_management_in_vote_account: true,
             enable_alt_bn128_g2_syscalls: true,
-            custom_commission_collector: true,
             block_revenue_sharing: true,
             vote_account_initialize_v2: true,
             direct_account_pointers_in_program_input: true,
             enable_sha512_syscall: true,
-            relax_post_exec_min_balance_check: true,
             relax_fee_payer_constraint: true,
             loader_v3_set_program_data_to_elf_length: true,
             early_instruction_trace_overflow_detection: true,
@@ -105,7 +100,6 @@ impl SVMFeatureSet {
             loader_v3_allow_prefunded_programdata: true,
             loader_v3_remove_extend_program: true,
             invoke_signed_v2: true,
-            loaderv3_programdata_size_floor: true,
         }
     }
 }

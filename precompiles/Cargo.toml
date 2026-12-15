@@ -20,7 +20,7 @@ agave-unstable-api = []
 
 [dependencies]
 agave-feature-set = { workspace = true }
-libsecp256k1 = { workspace = true, features = ["hmac"] }
+k256 = { workspace = true }
 openssl = { workspace = true }
 solana-ed25519 = { workspace = true }
 solana-ed25519-program = { workspace = true }

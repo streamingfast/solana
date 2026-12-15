@@ -19,13 +19,13 @@ use {
             BankingControlMsg, BankingStage,
             transaction_scheduler::scheduler_controller::SchedulerConfig,
         },
-        consensus::tower_storage::TowerStorage,
         repair::repair_service,
         validator::{
             BlockProductionMethod, SchedulerPacing, TransactionStructure, ValidatorStartProgress,
             should_require_vote_history_file,
         },
     },
+    solana_entry::block_component::MAX_BLOCK_USER_AGENT_LEN,
     solana_geyser_plugin_manager::GeyserPluginManagerRequest,
     solana_gossip::contact_info::{ContactInfo, Protocol, SOCKET_ADDR_UNSPECIFIED},
     solana_keypair::{Keypair, read_keypair_file},
@@ -38,7 +38,7 @@ use {
         collections::{HashMap, HashSet},
         env, error,
         fmt::{self, Display},
-        net::{IpAddr, SocketAddr},
+        net::SocketAddr,
         num::NonZeroUsize,
         path::{Path, PathBuf},
         sync::{
@@ -59,9 +59,9 @@ pub struct AdminRpcRequestMetadata {
     pub validator_exit: Arc<RwLock<Exit>>,
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
-    pub tower_storage: Arc<dyn TowerStorage>,
     pub vote_history_storage: Arc<dyn VoteHistoryStorage>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub post_init: Arc<RwLock<Option<AdminRpcRequestMetadataPostInit>>>,
     pub rpc_to_plugin_manager_sender: Option<Sender<GeyserPluginManagerRequest>>,
 }
@@ -101,6 +101,7 @@ pub struct AdminRpcContactInfo {
     pub tpu: SocketAddr,
     pub tpu_quic: Option<SocketAddr>,
     pub tpu_forwards: SocketAddr,
+    /// Retained for compatibility with the legacy admin RPC contact-info schema.
     pub tpu_vote: SocketAddr,
     pub rpc: SocketAddr,
     pub rpc_pubsub: SocketAddr,
@@ -224,6 +225,15 @@ pub trait AdminRpc {
     #[rpc(meta, name = "setEventFilter")]
     fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()>;
 
+    /// Sets the user agent written into the footer of blocks this node produces.
+    /// Must be at most 255 bytes (`MAX_BLOCK_USER_AGENT_LEN`).
+    #[rpc(meta, name = "setBlockUserAgent")]
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()>;
+
+    /// Resets the block footer user agent to the default.
+    #[rpc(meta, name = "resetBlockUserAgent")]
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()>;
+
     #[rpc(meta, name = "startTime")]
     fn start_time(&self, meta: Self::Metadata) -> Result<SystemTime>;
 
@@ -266,9 +276,6 @@ pub trait AdminRpc {
 
     #[rpc(meta, name = "validatorAdmissionTicketStatus")]
     fn vat_status(&self, meta: Self::Metadata) -> Result<AdminRpcValidatorAdmissionTicketStatus>;
-
-    #[rpc(meta, name = "selectActiveInterface")]
-    fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()>;
 
     #[rpc(meta, name = "repairShredFromPeer")]
     fn repair_shred_from_peer(
@@ -562,6 +569,21 @@ impl AdminRpc for AdminRpcImpl {
         Ok(())
     }
 
+    fn set_block_user_agent(&self, meta: Self::Metadata, user_agent: String) -> Result<()> {
+        if user_agent.len() > MAX_BLOCK_USER_AGENT_LEN {
+            return Err(jsonrpc_core::Error::invalid_params(format!(
+                "Block user agent must be at most {MAX_BLOCK_USER_AGENT_LEN} bytes"
+            )));
+        }
+        *meta.block_user_agent_override.write().unwrap() = Some(user_agent.into_bytes());
+        Ok(())
+    }
+
+    fn reset_block_user_agent(&self, meta: Self::Metadata) -> Result<()> {
+        *meta.block_user_agent_override.write().unwrap() = None;
+        Ok(())
+    }
+
     fn set_event_filter(&self, meta: Self::Metadata, filter: String) -> Result<()> {
         let stream_policy = filter
             .parse::<StreamPolicy>()
@@ -697,24 +719,6 @@ impl AdminRpc for AdminRpcImpl {
                 current_epoch_vote_accounts: epoch_vote_accounts.len(),
                 next_epoch_vat_failure_reason,
             })
-        })
-    }
-
-    fn select_active_interface(&self, meta: Self::Metadata, interface: IpAddr) -> Result<()> {
-        debug!("select_active_interface received: {interface}");
-        meta.with_post_init(|post_init| {
-            let node = post_init.node.as_ref().ok_or_else(|| {
-                jsonrpc_core::Error::invalid_params("`Node` not initialized in post_init")
-            })?;
-
-            node.switch_active_interface(interface, &post_init.cluster_info)
-                .map_err(|e| {
-                    jsonrpc_core::Error::invalid_params(format!(
-                        "Switching failed due to error {e}"
-                    ))
-                })?;
-            info!("Switched primary interface to {interface}");
-            Ok(())
         })
     }
 
@@ -1201,16 +1205,11 @@ mod tests {
         super::*,
         agave_snapshots::snapshot_config::SnapshotConfig,
         agave_votor::event::VotorEventSender,
-        assert_matches::assert_matches,
         crossbeam_channel::bounded,
         serde_json::Value,
-        solana_accounts_db::{
-            accounts_db::{ACCOUNTS_DB_CONFIG_FOR_TESTING, AccountsDbConfig},
-            accounts_index::AccountSecondaryIndexes,
-        },
+        solana_accounts_db::accounts_db::ACCOUNTS_DB_CONFIG_FOR_TESTING,
         solana_core::{
             admin_rpc_post_init::{KeyUpdaterType, KeyUpdaters},
-            consensus::tower_storage::NullTowerStorage,
             validator::{Validator, ValidatorConfig, ValidatorTpuConfig},
         },
         solana_gossip::{cluster_info::ClusterInfo, node::Node},
@@ -1229,13 +1228,12 @@ mod tests {
             bank_forks::BankForks,
             genesis_utils::{ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts},
         },
-        std::{collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
+        std::{assert_matches, collections::HashSet, fs::remove_dir_all, sync::atomic::AtomicBool},
         tokio::sync::mpsc,
     };
 
     #[derive(Default)]
     struct TestConfig {
-        account_indexes: AccountSecondaryIndexes,
         votor_event_sender: Option<VotorEventSender>,
     }
 
@@ -1263,10 +1261,7 @@ mod tests {
             let exit = Arc::new(AtomicBool::new(false));
             let validator_exit = create_validator_exit(exit);
             let (bank_forks, vote_keypair) = new_bank_forks_with_config(BankTestConfig {
-                accounts_db_config: AccountsDbConfig {
-                    account_indexes: Some(config.account_indexes),
-                    ..ACCOUNTS_DB_CONFIG_FOR_TESTING
-                },
+                accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
             });
 
             let (snapshot_request_sender, _) = bounded(1024);
@@ -1293,7 +1288,6 @@ mod tests {
                 validator_exit,
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: Arc::new(RwLock::new(vec![vote_keypair])),
-                tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
                 ),
@@ -1308,13 +1302,13 @@ mod tests {
                     outstanding_repair_requests: Arc::<
                         RwLock<repair_service::OutstandingShredRepairs>,
                     >::default(),
-                    node: None,
                     banking_control_sender: mpsc::channel(1).0,
                     snapshot_controller,
                     blockstore,
                     votor_event_sender,
                 }))),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
             let mut io = MetaIoHandler::default();
@@ -1337,13 +1331,53 @@ mod tests {
         (BankForks::new_rw_arc(bank), Arc::new(voting_keypair))
     }
 
+    #[test]
+    fn test_set_block_user_agent() {
+        let RpcHandler { io, meta } = RpcHandler::_start();
+        let block_user_agent_override = meta.block_user_agent_override.clone();
+        let send = |method: &str, params: Value| -> Value {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            });
+            serde_json::from_str(
+                &io.handle_request_sync(&request.to_string(), meta.clone())
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let set = |user_agent: &str| send("setBlockUserAgent", serde_json::json!([user_agent]));
+        let reset = || send("resetBlockUserAgent", serde_json::json!([]));
+        let ok = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null});
+
+        let max_len_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN);
+        for user_agent in ["my-client/1.0", "", max_len_user_agent.as_str()] {
+            assert_eq!(set(user_agent), ok);
+            assert_eq!(
+                *block_user_agent_override.read().unwrap(),
+                Some(user_agent.as_bytes().to_vec())
+            );
+        }
+
+        let too_long_user_agent = "a".repeat(MAX_BLOCK_USER_AGENT_LEN + 1);
+        assert_eq!(set(&too_long_user_agent)["error"]["code"], -32602);
+        assert_eq!(
+            *block_user_agent_override.read().unwrap(),
+            Some(max_len_user_agent.into_bytes())
+        );
+
+        assert_eq!(reset(), ok);
+        assert_eq!(*block_user_agent_override.read().unwrap(), None);
+    }
+
     // This test checks that the rpc call to `set_identity` works a expected with
     // Bank but without validator.
     #[test]
     fn test_set_identity() {
         let (votor_event_sender, votor_event_receiver) = bounded(1024);
         let rpc = RpcHandler::start_with_config(TestConfig {
-            account_indexes: AccountSecondaryIndexes::default(),
             votor_event_sender: Some(votor_event_sender),
         });
 
@@ -1507,12 +1541,12 @@ mod tests {
                 validator_exit: validator_config.validator_exit.clone(),
                 validator_exit_backpressure: HashMap::default(),
                 authorized_voter_keypairs: authorized_voter_keypairs.clone(),
-                tower_storage: Arc::new(NullTowerStorage {}),
                 vote_history_storage: Arc::new(
                     agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
                 ),
                 post_init: post_init.clone(),
                 staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+                block_user_agent_override: Arc::default(),
                 rpc_to_plugin_manager_sender: None,
             };
 
@@ -1548,7 +1582,6 @@ mod tests {
                 HashSet::from_iter(vec![
                     KeyUpdaterType::Tpu,
                     KeyUpdaterType::TpuForwards,
-                    KeyUpdaterType::TpuVote,
                     KeyUpdaterType::Forward,
                     KeyUpdaterType::RpcService,
                     KeyUpdaterType::Votor,
@@ -1595,12 +1628,12 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs: authorized_voter_keypairs.clone(),
-            tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
             ),
             post_init: post_init.clone(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 
@@ -1691,12 +1724,12 @@ mod tests {
             validator_exit,
             validator_exit_backpressure: HashMap::default(),
             authorized_voter_keypairs,
-            tower_storage: Arc::new(NullTowerStorage {}),
             vote_history_storage: Arc::new(
                 agave_votor::vote_history_storage::NullVoteHistoryStorage::default(),
             ),
             post_init: Arc::new(RwLock::new(None)),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             rpc_to_plugin_manager_sender: None,
         };
 
