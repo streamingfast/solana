@@ -4,6 +4,38 @@ This file tracks StreamingFast-specific changes to this fork of
 [anza-xyz/agave](https://github.com/anza-xyz/agave). Upstream changes are documented in
 [CHANGELOG.md](CHANGELOG.md).
 
+## v4.5.1-fh3.0
+
+### Changed
+
+- Merged upstream `v4.5.1`, which brings in 6 upstream commits on top of `v4.5.0`. The merge was
+  clean: no conflicts. The tree differs from upstream by the same files as `v4.5.0-fh3.0`.
+
+- The Geyser plugin interface is unchanged: Agave still pins
+  `agave-geyser-plugin-interface = "=6.0.0"`, and `geyser-plugin-manager`,
+  `geyser-plugin-host`, `transaction-status`, `rpc-client` and `rpc-client-api` are identical
+  to `v4.5.0`. Consumers only need to re-pin versions.
+
+- Rust toolchain stays at `1.99.1`.
+
+### Changes to block content
+
+- None. The upstream changes stay in the accounts lt hash, the accounts write cache, the
+  snapshot manifest and the leader's entry bytes budget, and do not reach the Geyser notifiers
+  or `transaction-status`.
+
+### Feature activations
+
+- No feature is added, removed or rekeyed.
+
+### Upstream changes worth knowing about
+
+- A leader packs at most half as many entry bytes per slot as before: 10 MiB instead of 20 MiB
+  with 400 ms slots, scaled down for shorter slots (#17424). Replay does not check this budget.
+
+- Snapshots no longer carry the stakes in the bank manifest (#17367). `v4.5.0` already ignores
+  that field when it loads a snapshot.
+
 ## v4.5.0-fh3.0
 
 > [!NOTE]
