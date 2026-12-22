@@ -4,6 +4,39 @@ This file tracks StreamingFast-specific changes to this fork of
 [anza-xyz/agave](https://github.com/anza-xyz/agave). Upstream changes are documented in
 [CHANGELOG.md](CHANGELOG.md).
 
+## v4.5.2-fh3.0
+
+### Changed
+
+- Merged upstream `v4.5.2`, which brings in 4 upstream commits on top of `v4.5.1`. The merge was
+  clean: no conflicts. The tree differs from upstream by the same files as `v4.5.1-fh3.0`.
+
+- The Geyser plugin interface is unchanged: Agave still pins
+  `agave-geyser-plugin-interface = "=6.0.0"`, and `geyser-plugin-manager`,
+  `geyser-plugin-host`, `transaction-status`, `rpc-client` and `rpc-client-api` are identical
+  to `v4.5.1`. Consumers only need to re-pin versions.
+
+- Rust toolchain stays at `1.99.1`.
+
+### Changes to block content
+
+- None. The upstream changes stay in the unified scheduler's abort path, the QUIC library and
+  the feature set, and do not reach the Geyser notifiers or `transaction-status`.
+
+### Feature activations
+
+- `full_inflation::devnet_and_testnet` (`DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC`) is
+  removed (#17339). It is not activated on mainnet-beta, testnet or devnet, so inflation and
+  rewards do not change. No feature is added or rekeyed.
+
+### Upstream changes worth knowing about
+
+- When a block's replay aborts, the unified scheduler now releases the transactions still
+  waiting on account locks, which used to stay in memory (#17556).
+
+- `anza-quinn` and `anza-quinn-proto` move from `0.11.12-vendor.2` and `0.11.19-vendor.2` to
+  `4.5.1-1` (#17559).
+
 ## v4.5.1-fh3.0
 
 ### Changed
