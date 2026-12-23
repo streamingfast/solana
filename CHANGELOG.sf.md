@@ -4,6 +4,64 @@ This file tracks StreamingFast-specific changes to this fork of
 [anza-xyz/agave](https://github.com/anza-xyz/agave). Upstream changes are documented in
 [CHANGELOG.md](CHANGELOG.md).
 
+## v5.0.0-beta.0-fh3.0
+
+> [!WARNING]
+> Agave 5.0 is a beta of a new major line. It runs Alpenglow consensus only: it cannot follow a
+> cluster that has not activated `alpenglow`.
+
+### Changed
+
+- Merged upstream `v5.0.0-beta.0`, which brings in 183 upstream commits on top of
+  `v5.0.0-alpha.2`. The merge was clean: no conflicts. The tree differs from upstream by the same
+  files as `v5.0.0-alpha.2-fh3.0`.
+
+- The Geyser plugin interface is unchanged: Agave still pins `agave-geyser-plugin-interface`
+  `=8.0.0`, and the sources of `geyser-plugin-manager` and `geyser-plugin-host` are unchanged
+  (only the host's test plugin is now built by a build script, #17148). Use
+  firehose-geyser-plugin `v5.0.0-beta.0-fh3.0`, built against the same Agave crates.
+
+- Rust toolchain moves from `1.99.1` to `1.100.1`, as upstream.
+
+### Changes to block content
+
+- No field, transaction kind or reward kind changes. Replay executes and reports transactions one
+  at a time with their index in the block (#17362), as the unified scheduler already did.
+
+- Replay now cancels a slot that finality excludes (#17044). The transactions it replayed before
+  the cancellation are already sent to plugins, but the bank is never frozen, confirmed or
+  rooted, like an abandoned fork.
+
+- Epoch rewards only follow the Alpenglow rules (#17265), which mainnet-beta, testnet and devnet
+  already use.
+
+- The bundled Token-2022 program, used by `solana-test-validator` and local clusters, moves from
+  10.0.0 to 11.1.0 (#17406), the version deployed on mainnet-beta and devnet.
+
+### Feature activations
+
+- `v5.0.0-beta.0` uses the feature IDs of the 4.5.0 rekeying (#17332, #17394), the same as Agave
+  4.5.x. The `v5.0.0-alpha.2` IDs are no longer checked.
+
+- Added `reject_unregistered_static_syscalls` (SIMD-0706): deploying or upgrading a program that
+  references an unknown syscall or `sol_alloc_free_` fails. Programs already deployed are not
+  rechecked. Not activated on any cluster.
+
+- Agave no longer checks `account_data_direct_mapping`, `virtual_address_space_adjustments`
+  (#17605) and `deplete_cu_meter_on_vm_failure` (#17525), which are active on mainnet-beta,
+  testnet and devnet, so their behavior is unchanged there.
+
+- Removed `remaining_compute_units_syscall_enabled` with the `sol_remaining_compute_units`
+  syscall (#17329), and `libsecp256k1_fail_on_bad_count`, `chained_merkle_conflict_duplicate_proofs`,
+  `verify_retransmitter_signature`, `vote_only_retransmitter_signed_fec_sets`,
+  `deprecate_legacy_vote_ixs` and `full_inflation::devnet_and_testnet`, none of them activated
+  on any cluster. `disable_sbpf_v0_execution` and `reenable_sbpf_v0_execution` exist in test
+  builds only.
+
+- Since the last check, `set_lamports_per_byte_to_2575`, `disable_sbpf_v0_v1_v2_deployment` and
+  `loader_v3_set_program_data_to_elf_length` are activated on mainnet-beta. They change values
+  only. Statuses checked on 2026-12-23.
+
 ## v5.0.0-alpha.2-fh3.0
 
 > [!WARNING]
